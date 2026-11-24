@@ -525,7 +525,7 @@ pub const Program = struct {
                 if (std.mem.eql(u8, declaration.name, import.imported) and !declaration.store_bound) break declaration;
             } else continue;
             for (target.declarations) |declaration| {
-                if (declaration.store_bound or std.ascii.isUpper(declaration.name[0])) continue;
+                if (!declaration.shared()) continue;
                 const taken = for (found.items) |known| {
                     if (std.mem.eql(u8, known.name, declaration.name)) break true;
                 } else false;
@@ -595,7 +595,7 @@ pub const Program = struct {
             // modules may name a helper alike.
             var helpers: std.ArrayList([]const u8) = .empty;
             for (module.declarations) |declaration| {
-                if (declaration.store_bound or std.ascii.isUpper(declaration.name[0])) continue;
+                if (!declaration.shared()) continue;
                 try helpers.append(arena, declaration.code);
             }
             if (helpers.items.len > 0) {
@@ -1220,6 +1220,24 @@ fn zig_string(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 const ElementIR = @FieldType(NodeIR, "element");
 const PlainAttrIR = @FieldType(AttributeIR, "attribute");
 
+const Filter = struct {
+    subject: *const ExpressionIR,
+    test_function: @FieldType(ExpressionIR, "function"),
+};
+
+/// `list.filter((one) => …)` as the subject of a `.map`; null for any other.
+fn filter_of(e: *const ExpressionIR) ?Filter {
+    if (e.* != .call or e.call.callee.* != .member or e.call.arguments.len != 1) return null;
+    const property = e.call.callee.member.property;
+    if (property != .string or !std.mem.eql(u8, property.string, "filter")) return null;
+    const function = e.call.arguments[0];
+    if (function.* != .function or function.function.parameters.len != 1 or function.function.locals.len > 0) return null;
+    return .{
+        .subject = e.call.callee.member.object,
+        .test_function = function.function,
+    };
+}
+
 const Generator = struct {
     arena: std.mem.Allocator,
     module: Module,
@@ -1446,15 +1464,18 @@ const Generator = struct {
         try gen.resolve_foreign();
 
         // A module that owns a store marks its root element as the island:
-        // `data-p-store` (and the seed) belong on it. A component-call or
-        // conditional root leaves the store to authored markup (a view may
-        // place `data-p-store` by hand inside its layout).
+        // `data-p-store` (and the seed) belong on it. A root drawn by another
+        // component (a page's `<IndexPage>`, whose layout writes the document)
+        // puts it on the first element of its own the module opens, inside the
+        // children it hands down: there the page's state lives. A conditional
+        // root leaves the store to authored markup.
         if (gen.module.wire) |wire| {
             const intrinsic_root = switch (gen.module.root.*) {
                 .element => |element_ir| element_ir.name == .intrinsic,
                 else => false,
             };
-            if (intrinsic_root) {
+            const component_root = gen.module.root.* == .element and !intrinsic_root;
+            if (intrinsic_root or (component_root and wire.kind != .family)) {
                 gen.root_store = wire.store;
                 gen.root_seeds = wire.seed_exprs;
             } else if (wire.kind == .family) {
@@ -1467,8 +1488,20 @@ const Generator = struct {
             // Event callbacks execute in the client companion, not during SSR; so does a
             // call of a function an object prop carries (a view's `ctx.query(...)`).
             if (binding.value.* == .function or gen.calls_carried_function(binding.value)) continue;
+            // So does a read or a write through `publr/operations` (`query(…)`, `call(…)`).
+            if (gen.calls_operations(binding.value)) continue;
             const value = try gen.expression(binding.value);
             const name = try gen.fresh("local");
+            // A map of texts has no value of its own: its reads are lowered from its entries.
+            if (value.type == .finite_map) {
+                try gen.locals.append(gen.arena, .{
+                    .name = name,
+                    .source_name = binding.name,
+                    .type = value.type,
+                    .binding = binding.value,
+                });
+                continue;
+            }
             try gen.line("const {s} = {s};", .{ name, value.code });
             try gen.line("_ = &{s};", .{name});
             try gen.locals.append(gen.arena, .{
@@ -1479,7 +1512,11 @@ const Generator = struct {
             });
         }
         gen.at_root = true;
-        try gen.node(gen.module.root);
+        if (gen.root_store != null and gen.module.root.* == .element and gen.module.root.element.name != .intrinsic) {
+            try gen.component_root_store();
+        } else {
+            try gen.node(gen.module.root);
+        }
         gen.at_root = false;
         try gen.flush();
 
@@ -1681,6 +1718,124 @@ const Generator = struct {
         return null;
     }
 
+    /// ` data-p-store="name"` and its `data-p` seed — the JSON the client store is primed
+    /// with, quotes attribute-escaped exactly as the DOM runtime authors them — written
+    /// where the writer is.
+    fn store_attributes(gen: *Generator, store_name: []const u8) Error!void {
+        try gen.static(" data-p-store=\"");
+        try gen.static_escaped(store_name, true);
+        try gen.static("\"");
+
+        if (gen.root_seeds.len > 0) {
+            const seeds = gen.root_seeds;
+            gen.root_seeds = &.{};
+            try gen.static(" data-p=\"{");
+            var has_optional = false;
+            for (seeds) |seed| {
+                if ((try gen.expression(seed.expr)).type.is_optional()) has_optional = true;
+            }
+            const separator = if (has_optional) try gen.fresh("seed_separator") else "";
+            if (has_optional) try gen.line("var {s}: []const u8 = \"\";", .{separator});
+            for (seeds, 0..) |seed, index| {
+                var lowered = try gen.expression(seed.expr);
+                const optional = lowered.type.is_optional();
+                if (optional) {
+                    const binding = try gen.fresh("seed");
+                    try gen.line("if ({s}) |{s}| {{", .{ lowered.code, binding });
+                    gen.indent += 1;
+                    lowered = .{
+                        .code = binding,
+                        .type = lowered.type.unwrapped(),
+                    };
+                }
+                if (has_optional) {
+                    try gen.line("try {s}.writeAll({s});", .{ gen.writer_name, separator });
+                    try gen.line("{s} = \",\";", .{separator});
+                } else if (index > 0) try gen.static(",");
+                try gen.static("&quot;");
+                try gen.static(seed.field);
+                try gen.static("&quot;:");
+                switch (lowered.type) {
+                    .string => try gen.line("try rt.write_seed_string({s}, {s});", .{ gen.writer_name, lowered.code }),
+                    // A closed string set seeds as its tag: the browser reads the same string.
+                    .enumeration => try gen.line("try rt.write_seed_string({s}, @tagName({s}));", .{ gen.writer_name, lowered.code }),
+                    .boolean => try gen.line("try {s}.writeAll(if ({s}) \"true\" else \"false\");", .{ gen.writer_name, lowered.code }),
+                    .number => try gen.line("try rt.write_number({s}, {s});", .{ gen.writer_name, lowered.code }),
+                    .null => try gen.static("null"),
+                    .array, .item, .strings => try gen.line("try rt.write_seed_value({s}, arena, {s});", .{ gen.writer_name, lowered.code }),
+                    .value => try gen.line("try rt.write_seed_from_value({s}, {s});", .{ gen.writer_name, lowered.code }),
+                    else => return gen.fail("a family seed of type {s} is not lowered", .{@tagName(lowered.type)}),
+                }
+                if (optional) {
+                    try gen.flush();
+                    gen.indent -= 1;
+                    try gen.line("}}", .{});
+                }
+            }
+            try gen.static("}\"");
+        }
+    }
+
+    /// A root drawn by another component (a page's `<IndexPage>`) carries the module's store
+    /// on the element that component opens first, so every part of the page (its children,
+    /// its `meta`, its `actions`) is inside it, wherever the parts are drawn.
+    fn component_root_store(gen: *Generator) Error!void {
+        const store_name = gen.root_store.?;
+        gen.root_store = null;
+        gen.arena_used = true;
+        const attributes = try gen.fresh("store_attributes");
+        const marker = try gen.fresh("store_writer");
+        const outer = gen.writer_name;
+        try gen.flush();
+        try gen.line("var {s}: std.Io.Writer.Allocating = .init(arena);", .{attributes});
+        gen.writer_name = try std.fmt.allocPrint(gen.arena, "(&{s}.writer)", .{attributes});
+        try gen.store_attributes(store_name);
+        try gen.flush();
+        gen.writer_name = outer;
+        try gen.line("var {s} = rt.RootAttributeWriter.written({s}, {s}.written());", .{ marker, outer, attributes });
+        gen.writer_name = try std.fmt.allocPrint(gen.arena, "(&{s}.writer)", .{marker});
+        try gen.node(gen.module.root);
+        try gen.flush();
+        gen.writer_name = outer;
+    }
+
+    /// `state.booking.status`: a path into a state field the server starts from a seed or
+    /// an initial value, read from that (`props.booking.status`); null for anything else.
+    fn seeded_path(gen: *Generator, e: *const ExpressionIR) Error!?Lowered {
+        const wire = gen.module.wire orelse return null;
+        const path = gen.wire_state_path(e) orelse return null;
+        if (!path.own or path.foreign) return null;
+        const dot = std.mem.indexOfScalar(u8, path.spec, '.') orelse return null;
+        const field = path.spec[0..dot];
+        const start: *const ExpressionIR = for (wire.seed_exprs) |seed| {
+            if (std.mem.eql(u8, seed.field, field)) break seed.expr;
+        } else for (wire.initials) |initial| {
+            if (std.mem.eql(u8, initial.field, field)) break initial.expr orelse return null;
+        } else return null;
+        const read = (try gen.rebased(e, field, start)) orelse return null;
+        return gen.attempt(read) catch |failure| switch (failure) {
+            error.OutOfMemory => failure,
+            else => null,
+        };
+    }
+
+    /// `e`, a member path into the state's `field`, read from `start` instead.
+    fn rebased(gen: *Generator, e: *const ExpressionIR, field: []const u8, start: *const ExpressionIR) Error!?*const ExpressionIR {
+        if (e.* != .member or e.member.property != .string) return null;
+        const object = e.member.object;
+        const reached = if (gen.wire_state_path(object)) |wired| std.mem.eql(u8, wired.spec, field) else false;
+        const base = if (reached) start else (try gen.rebased(object, field, start)) orelse return null;
+        const out = try gen.arena.create(ExpressionIR);
+        out.* = .{
+            .member = .{
+                .object = base,
+                .property = e.member.property,
+                .optional = e.member.optional,
+            },
+        };
+        return out;
+    }
+
     /// A list's rows as the render holds them: a state field's seed or initial, or,
     /// for a list a computation makes from one (`state.items.filter(…)`), the
     /// engine's answer read into the rows of the list it starts from.
@@ -1814,14 +1969,29 @@ const Generator = struct {
                 }
             }
         }
+        // Without an engine, a path into a field the server knows (`state.booking.status`,
+        // the field seeded from a prop) is read from its seed.
+        if (gen.expressions_field.len == 0 or gen.native_depth > 0) {
+            if (try gen.seeded_path(e)) |lowered| return .{
+                .lowered = lowered,
+            };
+        }
         // Anything but a field of the state itself is the engine's: a computation,
         // or a path into a field (`state.items.length`).
         const field = if (path) |wired| std.mem.indexOfScalar(u8, wired.spec, '.') == null else false;
         if (!field) {
             const call = (try gen.slot_call_for(e, .peek)) orelse return null;
             if (!call.live) return null;
-            // Without an engine the render has no first value for it.
-            if (gen.expressions_field.len == 0 or gen.native_depth > 0) return if (call.own) .unservable else null;
+            // Without an engine the render has no first value for it, unless it reads no
+            // state: a row's own values (`JSON.stringify([index])`) are the loop's locals.
+            if (gen.expressions_field.len == 0 or gen.native_depth > 0) {
+                if (!gen.reads_state(e)) {
+                    if (gen.attempt(e)) |lowered| return .{
+                        .lowered = lowered,
+                    } else |failure| if (failure == error.OutOfMemory) return failure;
+                }
+                return if (call.own) .unservable else null;
+            }
             return try gen.server_value(e);
         }
         if (try gen.seed_lowered(e)) |lowered| {
@@ -2179,58 +2349,7 @@ const Generator = struct {
         // as the DOM runtime authors them.
         if (gen.root_store) |store_name| {
             gen.root_store = null;
-            try gen.static(" data-p-store=\"");
-            try gen.static_escaped(store_name, true);
-            try gen.static("\"");
-
-            if (gen.root_seeds.len > 0) {
-                const seeds = gen.root_seeds;
-                gen.root_seeds = &.{};
-                try gen.static(" data-p=\"{");
-                var has_optional = false;
-                for (seeds) |seed| {
-                    if ((try gen.expression(seed.expr)).type.is_optional()) has_optional = true;
-                }
-                const separator = if (has_optional) try gen.fresh("seed_separator") else "";
-                if (has_optional) try gen.line("var {s}: []const u8 = \"\";", .{separator});
-                for (seeds, 0..) |seed, index| {
-                    var lowered = try gen.expression(seed.expr);
-                    const optional = lowered.type.is_optional();
-                    if (optional) {
-                        const binding = try gen.fresh("seed");
-                        try gen.line("if ({s}) |{s}| {{", .{ lowered.code, binding });
-                        gen.indent += 1;
-                        lowered = .{
-                            .code = binding,
-                            .type = lowered.type.unwrapped(),
-                        };
-                    }
-                    if (has_optional) {
-                        try gen.line("try {s}.writeAll({s});", .{ gen.writer_name, separator });
-                        try gen.line("{s} = \",\";", .{separator});
-                    } else if (index > 0) try gen.static(",");
-                    try gen.static("&quot;");
-                    try gen.static(seed.field);
-                    try gen.static("&quot;:");
-                    switch (lowered.type) {
-                        .string => try gen.line("try rt.write_seed_string({s}, {s});", .{ gen.writer_name, lowered.code }),
-                        // A closed string set seeds as its tag: the browser reads the same string.
-                        .enumeration => try gen.line("try rt.write_seed_string({s}, @tagName({s}));", .{ gen.writer_name, lowered.code }),
-                        .boolean => try gen.line("try {s}.writeAll(if ({s}) \"true\" else \"false\");", .{ gen.writer_name, lowered.code }),
-                        .number => try gen.line("try rt.write_number({s}, {s});", .{ gen.writer_name, lowered.code }),
-                        .null => try gen.static("null"),
-                        .array, .item, .strings => try gen.line("try rt.write_seed_value({s}, arena, {s});", .{ gen.writer_name, lowered.code }),
-                        .value => try gen.line("try rt.write_seed_from_value({s}, {s});", .{ gen.writer_name, lowered.code }),
-                        else => return gen.fail("a family seed of type {s} is not lowered", .{@tagName(lowered.type)}),
-                    }
-                    if (optional) {
-                        try gen.flush();
-                        gen.indent -= 1;
-                        try gen.line("}}", .{});
-                    }
-                }
-                try gen.static("}\"");
-            }
+            try gen.store_attributes(store_name);
         }
 
         var transport_parts: std.Io.Writer.Allocating = .init(gen.arena);
@@ -3191,6 +3310,13 @@ const Generator = struct {
                 if (target.type.unwrapped() == .enumeration) {
                     if (try gen.enum_expression(value, target.type)) |code| break :blk code;
                 }
+                // A list handed to a text prop (`classes={["a", on ? "b" : ""]}`) is the
+                // engine's, as the browser reads it, never a list of texts.
+                if (value.* == .array and target.type.unwrapped() == .string and
+                    gen.expressions_field.len > 0 and gen.native_depth == 0)
+                {
+                    break :blk try gen.coerce(try gen.engine_value(value), target.type);
+                }
                 const lowered = try gen.expression(value);
                 // Each module declares its own array item structs. Copy by field
                 // into the callee's schema instead of passing incompatible slices.
@@ -3377,6 +3503,18 @@ const Generator = struct {
                 }
                 break :blk false;
             },
+            .array => |array| blk: {
+                for (array.items) |item| {
+                    if (gen.reads_state(item)) break :blk true;
+                }
+                break :blk false;
+            },
+            .object => |object| blk: {
+                for (object.fields) |field| {
+                    if (gen.reads_state(field.value)) break :blk true;
+                }
+                break :blk false;
+            },
             else => false,
         };
     }
@@ -3409,16 +3547,17 @@ const Generator = struct {
         return std.fmt.allocPrint(gen.arena, "@as(?rt.Node, {s})", .{markup.code});
     }
 
-    /// `&[_]Callee.ParentsItem{ .{ .label = "Structure", .href = … }, … }`: an array
+    /// `&[_]<Callee's parents item>{ .{ .label = "Structure", .href = … }, … }`: an array
     /// literal of object literals for an array prop, each field coerced to the item's type.
     fn object_list(gen: *Generator, callee: []const u8, target: Field, items: []const *const ExpressionIR) Error![]const u8 {
         const prefix = "[]const ";
         if (!std.mem.startsWith(u8, target.zig_type, prefix)) {
             return gen.fail("\"{s}\" takes no list of objects", .{target.name});
         }
-        const item_type = target.zig_type[prefix.len..];
+        // The item type read from the callee's props, not named: a component another
+        // program draws (an installed plugin's stand-in) declares only its props.
         var out: std.Io.Writer.Allocating = .init(gen.arena);
-        try out.writer.print("&[_]{s}.{s}{{", .{ callee, item_type });
+        try out.writer.print("&[_]@typeInfo(@FieldType({s}.Props, \"{s}\")).pointer.child{{", .{ callee, target.name });
         for (items) |item| {
             if (item.* != .object) return gen.fail("a list for \"{s}\" holds only object literals", .{target.name});
             try out.writer.writeAll(" .{");
@@ -3842,6 +3981,16 @@ const Generator = struct {
         }, n, "as");
     }
 
+    /// `query(…)` or `call(…)` from `publr/operations`: they run only in the browser.
+    fn calls_operations(gen: *Generator, value: *const ExpressionIR) bool {
+        if (value.* != .call or value.call.callee.* != .reference) return false;
+        const local = value.call.callee.reference.name;
+        for (gen.module.imports) |import| {
+            if (std.mem.eql(u8, import.local, local) and std.mem.eql(u8, import.module, "publr/operations")) return true;
+        }
+        return false;
+    }
+
     fn is_publr_jsx_import(gen: *Generator, local: []const u8) bool {
         for (gen.module.imports) |import| {
             if (std.mem.eql(u8, import.local, local) and (std.mem.eql(u8, import.module, "publr/dom") or std.mem.eql(u8, import.module, "publr-dom") or std.mem.eql(u8, import.module, "publr") or std.mem.eql(u8, import.module, "publr-jsx"))) {
@@ -4073,6 +4222,12 @@ const Generator = struct {
         // An enum value fills a string prop as its tag name.
         if (lowered.type == .enumeration and target.unwrapped() == .string) {
             return std.fmt.allocPrint(gen.arena, "@tagName({s})", .{lowered.code});
+        }
+
+        // A text fills an enum prop by its tag (`tone={row.tone}`), as it does in the browser:
+        // a text no tag names leaves an optional prop out and fails the render of a required one.
+        if (lowered.type.unwrapped() == .string and target.unwrapped() == .enumeration) {
+            return gen.text_into_enum(lowered, target);
         }
 
         return gen.fail("a {s} value cannot fill a prop of type {s}", .{
@@ -4419,6 +4574,11 @@ const Generator = struct {
         }
         const positioned = function.function.parameters.len == 2;
 
+        // Without the script engine (an installed plugin's view) a filtered list is drawn
+        // here; with it, the engine draws it.
+        if (gen.expressions_field.len == 0) {
+            if (filter_of(call.callee.member.object)) |filter| return gen.filtered_loop(filter, function.function);
+        }
         if (try gen.wire_spec(call.callee.member.object)) |wired| {
             const parameter_source = function.function.parameters[0];
             const parameter = try gen.local_name(parameter_source);
@@ -4504,6 +4664,44 @@ const Generator = struct {
 
     /// `for (<subject>) |<item>| {`, or with the item's position, `.map((item, i) => …)`, bound
     /// as a number local `i` (popped by the caller after the item).
+    /// `list.filter((one) => …).map((one) => …)`: the rows the test keeps, drawn on the
+    /// server (the list's own reactive rows are the unfiltered `.map`'s).
+    fn filtered_loop(gen: *Generator, filter: Filter, function: anytype) Error!void {
+        if (function.parameters.len != 1) return gen.fail("a filtered list's `.map` takes the item alone", .{});
+        const subject = try gen.expression(filter.subject);
+        const item_type: Type = switch (subject.type) {
+            .array => |fields| .{
+                .item = fields,
+            },
+            .strings => .string,
+            else => return gen.fail("`.filter` on a {s} is not lowered", .{@tagName(subject.type)}),
+        };
+        const parameter = try gen.fresh("publr_kept");
+        try gen.flush();
+        try gen.line("for ({s}) |{s}| {{", .{ subject.code, parameter });
+        gen.indent += 1;
+        const mark = gen.locals.items.len;
+        defer gen.locals.shrinkRetainingCapacity(mark);
+        try gen.locals.append(gen.arena, .{
+            .name = parameter,
+            .source_name = filter.test_function.parameters[0],
+            .type = item_type,
+        });
+        const kept = try gen.truthy(try gen.expression(filter.test_function.body));
+        try gen.line("if (!({s})) continue;", .{kept});
+        // The row under the map's own name: each local is one capture by its name.
+        _ = gen.locals.pop();
+        try gen.locals.append(gen.arena, .{
+            .name = parameter,
+            .source_name = function.parameters[0],
+            .type = item_type,
+        });
+        try gen.child_expression(function.body);
+        try gen.flush();
+        gen.indent -= 1;
+        try gen.line("}}", .{});
+    }
+
     fn loop_head(gen: *Generator, subject: []const u8, parameter: []const u8, function: anytype) Error!void {
         if (function.parameters.len < 2) {
             return gen.line("for ({s}) |{s}| {{", .{ subject, parameter });
@@ -5411,6 +5609,148 @@ const Generator = struct {
         };
     }
 
+    /// `list.filter(…)`, `list.some(…)`, `list.every(…)`, `list.find(…)` over a list of
+    /// objects or texts, the arrow's body lowered per item (and its index, a number): the
+    /// items that pass (a list in the arena), whether any or all pass, the first that passes.
+    /// Null for any other method.
+    fn array_method(gen: *Generator, object: *const ExpressionIR, method: []const u8, arguments: []const *const ExpressionIR) Error!?Lowered {
+        if (std.mem.eql(u8, method, "join")) return gen.joined_texts(object, arguments);
+        const Kind = enum { filter, some, every, find };
+        const kind = std.meta.stringToEnum(Kind, method) orelse return null;
+        const subject = try gen.expression(object);
+        const item_type: Type = switch (subject.type) {
+            .array => |item_fields| .{
+                .item = item_fields,
+            },
+            .strings => .string,
+            else => return null,
+        };
+        if (arguments.len != 1 or arguments[0].* != .function) {
+            return gen.fail("{s} takes an arrow function", .{method});
+        }
+        const function = arguments[0].function;
+        if (function.parameters.len == 0 or function.parameters.len > 2) {
+            return gen.fail("{s} takes an arrow function of the item and its index", .{method});
+        }
+
+        const parameter = try gen.local_name(function.parameters[0]);
+        try gen.locals.append(gen.arena, .{
+            .name = parameter,
+            .source_name = function.parameters[0],
+            .type = item_type,
+        });
+        var position: ?[]const u8 = null;
+        if (function.parameters.len == 2) {
+            position = try gen.local_name(function.parameters[1]);
+            try gen.locals.append(gen.arena, .{
+                .name = position.?,
+                .source_name = function.parameters[1],
+                .type = .number,
+            });
+        }
+        const predicate = try gen.truthy(try gen.expression(function.body));
+        if (position != null) _ = gen.locals.pop();
+        _ = gen.locals.pop();
+
+        const label = try gen.fresh("publr_list");
+        const all = try gen.fresh("publr_all");
+        const at = try gen.fresh("publr_at");
+        const capture = if (mentions(predicate, parameter)) parameter else "_";
+        // The item's index as a number, where the test reads it.
+        const counted = if (position) |name| (if (mentions(predicate, name))
+            try std.fmt.allocPrint(gen.arena, "const {s}: f64 = @floatFromInt({s}); ", .{ name, at })
+        else
+            "") else "";
+        const counts = kind == .filter or kind == .find or counted.len > 0;
+        // `for (list, 0..) |one, at|`, or `for (list) |one|` where nothing reads the index.
+        const walk = if (counts)
+            try std.fmt.allocPrint(gen.arena, "for ({s}, 0..) |{s}, {s}|", .{ all, capture, at })
+        else
+            try std.fmt.allocPrint(gen.arena, "for ({s}) |{s}|", .{ all, capture });
+        var out: std.Io.Writer.Allocating = .init(gen.arena);
+        try out.writer.print("({s}: {{ const {s} = {s}; ", .{ label, all, subject.code });
+        switch (kind) {
+            .filter => {
+                const kept = try gen.fresh("publr_kept");
+                const count = try gen.fresh("publr_count");
+                gen.arena_used = true;
+                try out.writer.print("const {s} = try arena.alloc(std.meta.Elem(@TypeOf({s})), {s}.len); var {s}: usize = 0; ", .{ kept, all, all, count });
+                try out.writer.print("{s} {{ {s}if ({s}) {{ {s}[{s}] = {s}[{s}]; {s} += 1; }} }} ", .{ walk, counted, predicate, kept, count, all, at, count });
+                try out.writer.print("break :{s} @as(@TypeOf({s}), {s}[0..{s}]); }})", .{ label, all, kept, count });
+            },
+            .some, .every => {
+                const pass = if (kind == .some) "" else "!";
+                const found = if (kind == .some) "true" else "false";
+                const none = if (kind == .some) "false" else "true";
+                try out.writer.print("{s} {{ {s}if ({s}({s})) break :{s} {s}; }} break :{s} {s}; }})", .{ walk, counted, pass, predicate, label, found, label, none });
+            },
+            .find => {
+                try out.writer.print("{s} {{ {s}if ({s}) break :{s} @as(?std.meta.Elem(@TypeOf({s})), {s}[{s}]); }} break :{s} null; }})", .{ walk, counted, predicate, label, all, all, at, label });
+            },
+        }
+        return .{
+            .code = out.written(),
+            .type = switch (kind) {
+                .filter => subject.type,
+                .some, .every => .boolean,
+                .find => switch (item_type) {
+                    .item => |fields| .{
+                        .opt_item = fields,
+                    },
+                    else => .opt_string,
+                },
+            },
+        };
+    }
+
+    /// `texts.join(", ")`: the texts in one, as JavaScript joins them (`,` with no separator).
+    /// Null when the subject is not a list of texts.
+    fn joined_texts(gen: *Generator, object: *const ExpressionIR, arguments: []const *const ExpressionIR) Error!?Lowered {
+        const subject = gen.attempt(object) catch return null;
+        const list = switch (subject.type) {
+            .strings => subject.code,
+            .opt_strings => try std.fmt.allocPrint(gen.arena, "({s} orelse &.{{}})", .{subject.code}),
+            else => return null,
+        };
+        if (arguments.len > 1) return gen.fail("join() takes one text", .{});
+        const separator = if (arguments.len == 0) "\",\"" else blk: {
+            const lowered = try gen.expression(arguments[0]);
+            if (lowered.type != .string) return gen.fail("join() takes a text", .{});
+            break :blk lowered.code;
+        };
+        gen.arena_used = true;
+        return .{
+            .code = try std.fmt.allocPrint(gen.arena, "(try std.mem.join(arena, {s}, {s}))", .{ separator, list }),
+            .type = .string,
+        };
+    }
+
+    /// A text as an enum prop: the tag it names.
+    fn text_into_enum(gen: *Generator, lowered: Lowered, target: Type) Error![]const u8 {
+        std.debug.assert(lowered.type.unwrapped() == .string);
+        std.debug.assert(target.unwrapped() == .enumeration);
+
+        const label = try gen.fresh("publr_tag");
+        const text = try gen.fresh("publr_text");
+        var out: std.Io.Writer.Allocating = .init(gen.arena);
+        try out.writer.print("({s}: {{ ", .{label});
+        if (lowered.type.is_optional()) {
+            const none = if (target.is_optional()) try std.fmt.allocPrint(gen.arena, "break :{s} null", .{label}) else "return error.InvalidEnumTag";
+            try out.writer.print("const {s}: []const u8 = {s} orelse {s}; ", .{ text, lowered.code, none });
+        } else {
+            try out.writer.print("const {s}: []const u8 = {s}; ", .{ text, lowered.code });
+        }
+        for (target.unwrapped().enumeration.values) |tag| {
+            try out.writer.print("if (std.mem.eql(u8, {s}, \"{s}\")) break :{s} .@\"{s}\"; ", .{ text, tag, label, tag });
+        }
+        if (target.is_optional()) {
+            try out.writer.print("break :{s} null; }})", .{label});
+        } else {
+            try out.writer.writeAll("return error.InvalidEnumTag; })");
+        }
+        return out.written();
+    }
+
     /// An engine's value as a typed prop: an enum by its tag among the type's own
     /// (an enum literal fills the callee's type), anything else through `rt.value_into`.
     fn value_into(gen: *Generator, code: []const u8, target: Type) Error![]const u8 {
@@ -5847,6 +6187,10 @@ const Generator = struct {
                         };
                     }
 
+                    if (try gen.string_method(callee_member.object, method, call.arguments)) |lowered| return lowered;
+
+                    if (try gen.array_method(callee_member.object, method, call.arguments)) |lowered| return lowered;
+
                     // `array.findIndex((item) => item.f === v)` → a labeled search
                     // loop returning the index, or -1, as a TypeScript number.
                     if (std.mem.eql(u8, method, "findIndex")) {
@@ -5886,6 +6230,35 @@ const Generator = struct {
                             .type = .number,
                         };
                     }
+                }
+                if (call.callee.* == .member and call.callee.member.object.* == .reference and
+                    call.callee.member.object.reference.source == .local and
+                    std.mem.eql(u8, call.callee.member.object.reference.name, "JSON") and
+                    call.callee.member.property == .string and
+                    std.mem.eql(u8, call.callee.member.property.string, "stringify") and
+                    call.arguments.len == 1 and call.arguments[0].* == .array)
+                {
+                    // `JSON.stringify([a, b])`: an event's arguments (`data-p-args-click`) as
+                    // JavaScript writes them; a whole number is written without a fraction,
+                    // as `std.json` writes an f64.
+                    var items: std.Io.Writer.Allocating = .init(gen.arena);
+                    for (call.arguments[0].array.items) |item| {
+                        const lowered = try gen.expression(item);
+                        switch (lowered.type) {
+                            .string, .opt_string, .number, .opt_number, .boolean, .opt_boolean, .item, .opt_item, .strings, .array => {},
+                            .enumeration => {
+                                items.writer.print(" @tagName({s}),", .{lowered.code}) catch return error.OutOfMemory;
+                                continue;
+                            },
+                            else => return gen.fail("JSON.stringify of a {s} is not lowered", .{@tagName(lowered.type)}),
+                        }
+                        items.writer.print(" {s},", .{lowered.code}) catch return error.OutOfMemory;
+                    }
+                    gen.arena_used = true;
+                    return .{
+                        .code = try std.fmt.allocPrint(gen.arena, "(try std.json.Stringify.valueAlloc(arena, .{{{s} }}, .{{}}))", .{items.written()}),
+                        .type = .string,
+                    };
                 }
                 if (call.callee.* == .reference) {
                     const callee_name = call.callee.reference.name;
@@ -5939,7 +6312,7 @@ const Generator = struct {
                         return gen.fail("publr-dom's {s}() is not lowered", .{callee_name});
                     }
                 }
-                return gen.fail("expression kind \"call\" is not lowered here", .{});
+                return gen.fail("the call {s}(…) is not lowered here: an installed plugin's view runs no JavaScript on the server, so compute it in the plugin and pass it as a prop", .{callee_text(call.callee)});
             },
             // An empty array literal (`value ?? []`) is an empty string slice
             // unless a type assertion (`[] as Row[]`) gives its items.
@@ -5951,7 +6324,7 @@ const Generator = struct {
                         .type = .strings,
                     };
                 }
-                return gen.fail("a non-empty array literal is not lowered", .{});
+                return gen.array_literal(e);
             },
             // `undefined` — an absent value; lowers exactly like the null literal
             // (`x === undefined` → a null check, an absent attribute is omitted).
@@ -6144,9 +6517,122 @@ const Generator = struct {
             },
             .template => return gen.template(e),
             .chain => |chain| return gen.expression(chain.expression),
+            // `{ a: "x", b: "y" }` in a component's body: a map of texts, read as a
+            // module-level one is (`m[key]`).
+            .object => |object| {
+                var entries: std.ArrayList(Type.MapEntry) = .empty;
+                for (object.fields) |field| {
+                    if (field.value.* != .literal or field.value.literal != .string) {
+                        return gen.fail("an object literal is lowered only as a map of texts; \"{s}\" is not a text", .{field.name});
+                    }
+                    try entries.append(gen.arena, .{
+                        .key = field.name,
+                        .value = field.value.literal.string,
+                    });
+                }
+                if (entries.items.len == 0) return gen.fail("an empty object literal is not lowered", .{});
+                return .{
+                    .code = "",
+                    .type = .{
+                        .finite_map = entries.items,
+                    },
+                };
+            },
             .unsupported => |unsupported| return gen.fail("expression kind \"unsupported\" ({s}) is not lowered here", .{unsupported.feature}),
             else => return gen.fail("expression kind \"{s}\" is not lowered here", .{@tagName(e.*)}),
         }
+    }
+
+    /// A non-empty array literal: texts as a slice of texts (`["a", b]`), objects of the same
+    /// fields as a slice of a struct declared at file scope from the first one's values
+    /// (`[{ name: "a", count: 1 }]`), each field a text, a number or a switch.
+    fn array_literal(gen: *Generator, e: *const ExpressionIR) Error!Lowered {
+        const items = e.array.items;
+        std.debug.assert(items.len > 0);
+
+        var code: std.Io.Writer.Allocating = .init(gen.arena);
+        if (items[0].* != .object) {
+            for (items) |item| {
+                const lowered = try gen.expression(item);
+                if (lowered.type != .string) {
+                    return gen.fail("an array literal is lowered only of texts or of objects; an item is a {s}", .{@tagName(lowered.type)});
+                }
+                code.writer.print(" {s},", .{lowered.code}) catch return error.OutOfMemory;
+            }
+            return .{
+                .code = try std.fmt.allocPrint(gen.arena, "@as([]const []const u8, &.{{{s} }})", .{code.written()}),
+                .type = .strings,
+            };
+        }
+
+        const first = items[0].object.fields;
+        var values: std.ArrayList(Lowered) = .empty;
+        for (items) |item| {
+            if (item.* != .object or item.object.fields.len != first.len) {
+                return gen.fail("an array literal's objects must have the same fields", .{});
+            }
+            for (first) |field| {
+                const value = for (item.object.fields) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, field.name)) break candidate.value;
+                } else return gen.fail("an array literal's objects must have the same fields; one lacks \"{s}\"", .{field.name});
+                try values.append(gen.arena, try gen.expression(value));
+            }
+        }
+
+        const struct_type = for (gen.asserted_arrays.items) |entry| {
+            if (entry.expression == e) break entry.lowered;
+        } else blk: {
+            var fields: analyze.Schema = .init(gen.arena);
+            for (first, values.items[0..first.len]) |field, value| {
+                const kind: analyze.PropType = switch (value.type) {
+                    .string => .string,
+                    .number => .number,
+                    .boolean => .boolean,
+                    else => return gen.fail("an array literal's field \"{s}\" is a {s}; texts, numbers and switches are lowered", .{ field.name, @tagName(value.type) }),
+                };
+                try fields.put(field.name, .{
+                    .type = kind,
+                    .optional = false,
+                });
+            }
+            const fields_box = try gen.arena.create(analyze.Schema);
+            fields_box.* = fields;
+            var schema: analyze.Schema = .init(gen.arena);
+            try schema.put(try gen.fresh("literal"), .{
+                .type = .array,
+                .optional = false,
+                .fields = fields_box,
+            });
+            var types: std.Io.Writer.Allocating = .init(gen.arena);
+            var type_names: TypeNames = .empty;
+            const adapted = try adapt_props(gen.arena, &schema, &types.writer, gen.module.name, &type_names);
+            try gen.asserted_types.appendSlice(gen.arena, types.written());
+            const declared: Lowered = .{
+                .code = adapted[0].zig_type,
+                .type = adapted[0].type,
+            };
+            try gen.asserted_arrays.append(gen.arena, .{
+                .expression = e,
+                .lowered = declared,
+            });
+            break :blk declared;
+        };
+
+        for (0..items.len) |row| {
+            code.writer.writeAll(" .{") catch return error.OutOfMemory;
+            for (first, values.items[row * first.len ..][0..first.len]) |field, value| {
+                const wanted = find_field(struct_type.type.array, field.name).?;
+                if (std.meta.activeTag(value.type) != std.meta.activeTag(wanted.type)) {
+                    return gen.fail("an array literal's field \"{s}\" changes type between items", .{field.name});
+                }
+                code.writer.print(" .{f} = {s},", .{ std.zig.fmtId(field.name), value.code }) catch return error.OutOfMemory;
+            }
+            code.writer.writeAll(" },") catch return error.OutOfMemory;
+        }
+        return .{
+            .code = try std.fmt.allocPrint(gen.arena, "@as({s}, &.{{{s} }})", .{ struct_type.code, code.written() }),
+            .type = struct_type.type,
+        };
     }
 
     /// An empty literal typed by its assertion: the item struct (and its
@@ -6270,6 +6756,49 @@ const Generator = struct {
 
     /// A local's name as Zig spells it: one that is a keyword or a primitive (`type`,
     /// `error`) escaped (`@"type"`), so a list's `(type) => ...` lowers as written.
+    /// A string's own methods a page writes with, lowered natively so a render without the
+    /// script engine (an installed plugin's view) draws them: `toUpperCase`, `toLowerCase`,
+    /// `trim`, `startsWith`, `endsWith`, `includes`. Null for any other method or subject.
+    fn string_method(gen: *Generator, object: *const ExpressionIR, method: []const u8, arguments: []const *const ExpressionIR) Error!?Lowered {
+        const known = [_][]const u8{ "toUpperCase", "toLowerCase", "trim", "startsWith", "endsWith", "includes" };
+        const named = for (known) |one| {
+            if (std.mem.eql(u8, one, method)) break true;
+        } else false;
+        if (!named) return null;
+        const subject = gen.attempt(object) catch return null;
+        const text = switch (subject.type) {
+            .string => subject.code,
+            .opt_string => try std.fmt.allocPrint(gen.arena, "({s} orelse \"\")", .{subject.code}),
+            else => return null,
+        };
+        if (std.mem.eql(u8, method, "toUpperCase") or std.mem.eql(u8, method, "toLowerCase")) {
+            if (arguments.len != 0) return gen.fail("{s}() takes no arguments", .{method});
+            gen.arena_used = true;
+            return .{
+                .code = try std.fmt.allocPrint(gen.arena, "rt.cased(arena, {s}, {s})", .{ text, if (method[2] == 'U') "true" else "false" }),
+                .type = .string,
+            };
+        }
+        if (std.mem.eql(u8, method, "trim")) {
+            if (arguments.len != 0) return gen.fail("trim() takes no arguments", .{});
+            return .{
+                .code = try std.fmt.allocPrint(gen.arena, "rt.trimmed({s})", .{text}),
+                .type = .string,
+            };
+        }
+        if (arguments.len != 1) return gen.fail("{s}() takes one text", .{method});
+        const wanted = try gen.expression(arguments[0]);
+        if (wanted.type != .string) return gen.fail("{s}() takes a text", .{method});
+        const code = if (std.mem.eql(u8, method, "includes"))
+            try std.fmt.allocPrint(gen.arena, "(std.mem.indexOf(u8, {s}, {s}) != null)", .{ text, wanted.code })
+        else
+            try std.fmt.allocPrint(gen.arena, "std.mem.{s}(u8, {s}, {s})", .{ method, text, wanted.code });
+        return .{
+            .code = code,
+            .type = .boolean,
+        };
+    }
+
     fn local_name(gen: *Generator, name: []const u8) Error![]const u8 {
         return std.fmt.allocPrint(gen.arena, "{f}", .{std.zig.fmtId(name)}) catch error.OutOfMemory;
     }
@@ -6594,6 +7123,19 @@ const Generator = struct {
         if (alternate.type == .union_value and consequent.type == .string) {
             alternate = try gen.union_as_string(alternate);
         }
+        // An empty list (`[]`) takes the other arm's list type: `hidden ? [] : rows`.
+        if (is_empty_list(consequent) and is_list(alternate.type)) {
+            consequent = .{
+                .code = try std.fmt.allocPrint(gen.arena, "@as(@TypeOf({s}), &.{{}})", .{alternate.code}),
+                .type = alternate.type,
+            };
+        }
+        if (is_empty_list(alternate) and is_list(consequent.type)) {
+            alternate = .{
+                .code = try std.fmt.allocPrint(gen.arena, "@as(@TypeOf({s}), &.{{}})", .{consequent.code}),
+                .type = consequent.type,
+            };
+        }
         // One arm from the engine: the other becomes a value too.
         if (consequent.type == .value and alternate.type != .value) alternate = try gen.as_value(alternate);
         if (alternate.type == .value and consequent.type != .value) consequent = try gen.as_value(consequent);
@@ -6860,7 +7402,33 @@ fn renders_children_prop(n: *const ElementIR) bool {
 /// A rest attribute a component call may forward onto the callee's rendered
 /// root: hyphenated names (`data-part`, `aria-*`) plus a few plain HTML ones.
 /// Authored `data-p-*` transport stays an error.
+/// `[]` as lowered with no type to give its items.
+fn is_empty_list(lowered: Lowered) bool {
+    return lowered.type == .strings and std.mem.eql(u8, lowered.code, "&.{}");
+}
+
+fn is_list(t: Type) bool {
+    return switch (t) {
+        .array, .strings, .opt_strings, .values => true,
+        else => false,
+    };
+}
+
+/// A callee as the source names it, for an error: `rows.join`, `format`, `a.b.c`.
+fn callee_text(callee: *const ExpressionIR) []const u8 {
+    return switch (callee.*) {
+        .reference => |reference| reference.name,
+        .member => |member| switch (member.property) {
+            .string => |property| property,
+            else => "a computed member",
+        },
+        else => @tagName(callee.*),
+    };
+}
+
 fn is_forwardable_attribute(name: []const u8) bool {
+    // An event's arguments (`onClick={() => remove(id)}` on a component) ride onto its root.
+    if (std.mem.startsWith(u8, name, "data-p-args-")) return true;
     if (std.mem.startsWith(u8, name, "data-p-") or std.mem.eql(u8, name, "data-p")) return false;
     if (std.mem.indexOfScalar(u8, name, '-') != null) return true;
     return std.mem.eql(u8, name, "role") or std.mem.eql(u8, name, "tabindex") or std.mem.eql(u8, name, "for");
@@ -7874,8 +8442,9 @@ test "with an engine, a list a computation makes draws its rows from the engine'
     // The browser's list is the slot; the server's rows are its answer, typed as the state's.
     try std.testing.expect(std.mem.indexOf(u8, code, "data-p-for=\\\"item of $e_Picks_1\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "(try rt.value_into(@TypeOf(props.items), arena, (try rt.evaluate(") != null);
-    // A list over props the render cannot filter is the engine's too.
-    try std.testing.expect(std.mem.indexOf(u8, code, "(try rt.value_into(@TypeOf(props.rows), arena, (try rt.evaluate(") != null);
+    // A list over props the render filters itself.
+    try std.testing.expect(std.mem.indexOf(u8, code, "const publr_all_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "(try rt.value_into(@TypeOf(props.rows), arena, (try rt.evaluate(") == null);
 }
 
 test "an unseeded state field cast to a string union fills an enum prop with its initial" {

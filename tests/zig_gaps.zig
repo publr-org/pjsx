@@ -880,7 +880,7 @@ test "closed gap: a literal list of objects fills an array prop" {
             \\export function Page() { return <Trail parents={[{ label: "Structure", href: "/admin/structure" }]} />; }
         },
     }, "Page");
-    try expectMatch(code, "\\.parents = &\\[_\\]Trail\\.ParentsItem\\{ \\.\\{ \\.label = \"Structure\", \\.href = \"/admin/structure\", \\},", "");
+    try expectMatch(code, "\\.parents = &\\[_\\]@typeInfo\\(@FieldType\\(Trail\\.Props, \"parents\"\\)\\)\\.pointer\\.child\\{ \\.\\{ \\.label = \"Structure\", \\.href = \"/admin/structure\", \\},", "");
 }
 
 test "closed gap: markup fills a node prop, absent when guarded off" {
@@ -1251,4 +1251,375 @@ test "closed gap: a list of another component's state the types do not shape dra
     try expectContains(code, "const row_key_");
     try expectContains(code, "try rt.value_json(arena, (try rt.value_member(arena, panel, \"label\")))");
     try expectContains(code, ".src = (try rt.value_into([]const u8, arena, (try rt.value_member(arena, panel, \"src\"))))");
+}
+
+fn lowersWithoutEngine(a: std.mem.Allocator, comptime name: []const u8, source: []const u8) ![]const u8 {
+    const ir = try pjsx.compiler.createPjsxModule(a, source, name ++ ".ptsx", .{});
+    var program = try pjsx.targets.zig.Program.init(a, &.{ir});
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    return program.listing(a, name) catch |e| {
+        std.debug.print("\n{s} pjsx diagnostic: {s}\n", .{ name, pjsx.lastError() });
+        return e;
+    };
+}
+
+test "closed gap: a string's methods and a body's helper lower without the engine" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "Codes",
+        \\import { Publr } from "publr-jsx";
+        \\export function Codes({ title, items }: { title: string; items: Array<{ id: string; name: string }> }) {
+        \\  const upper = title.trim().toUpperCase();
+        \\  const label = (name: string) => name.toLowerCase() + "!";
+        \\  return <div>
+        \\    <span>{upper}</span>
+        \\    {items.map((item) => <p title={label(item.name)}>{item.id.startsWith("a") ? "A" : "B"}</p>)}
+        \\  </div>;
+        \\}
+    );
+    try expectContains(code, "rt.cased(arena, rt.trimmed(");
+    const filtered = try lowersWithoutEngine(a, "Choices",
+        \\export function Choices({ fields, choices }: { fields: Array<{ name: string }>; choices: Array<{ field: string; label: string }> }) {
+        \\  return <div>{fields.map((field) => <ul>{choices.filter((choice) => choice.field === field.name).map((choice) => <li>{choice.label}</li>)}</ul>)}</div>;
+        \\}
+    );
+    try expectContains(filtered, ") continue;");
+    try expectContains(code, "std.mem.startsWith(u8, ");
+}
+
+test "closed gap: a page drawn by a layout component carries its state on its first own element" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = compile(a, &.{
+        .{
+            "Shell.ptsx",
+            \\export function Shell({ children }: { children: JSX.Element }) {
+            \\  return <main>{children}</main>;
+            \\}
+        },
+        .{
+            "Page.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Shell } from "./Shell.ptsx";
+            \\export function Page({ title }: { title: string }) {
+            \\  const state = Publr.reactive({ open: false });
+            \\  const toggle = () => {
+            \\    state.open = !state.open;
+            \\  };
+            \\  return <Shell><div><button onClick={toggle}>{title}</button>{state.open && <p>Open</p>}</div></Shell>;
+            \\}
+        },
+    }, "Page") catch |e| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return e;
+    };
+    try expectContains(code, "data-p-store");
+}
+
+fn lowersScript(a: std.mem.Allocator, comptime name: []const u8, source: []const u8) ![]const u8 {
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, source, name ++ ".ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    return pjsx.targets.render_js.programFile(a, program) catch |e| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return e;
+    };
+}
+
+test "closed gap: an inline arrow hands a row's values to an action" {
+    // customers' AddressBook: `onClick={() => remove(index)}` inside `.map`. The event names
+    // the action; `data-p-args-click` carries the arguments as JSON, drawn on the server and
+    // bound in the list's template, and the store's action reads them back.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\export function Rows({ items = [] }: { items?: string[] }) {
+        \\  const state = Publr.reactive({ items: items });
+        \\  const remove = (index: number, item: string) => {
+        \\    state.items = state.items.filter((_, at) => at !== index && item !== "");
+        \\  };
+        \\  return <ul>{state.items.map((item, index) => <li><button onClick={() => remove(index, item)}>{item}</button></li>)}</ul>;
+        \\}
+    ;
+    const native = try lowersWithoutEngine(a, "Rows", source);
+    try expectContains(native, "try rt.escape((&row_writer_3.writer), (try std.json.Stringify.valueAlloc(arena, .{ index, item, }, .{})));");
+    try expectContains(native, "data-p-on=\\\"click:remove\\\" data-p-bind=\\\"data-p-args-click:$e_Rows_1\\\"");
+
+    const script = try lowersScript(a, "Rows", source);
+    try expectContains(script, "e_Rows_1: ({ index, item }) => JSON.stringify([index, item]),");
+    try expectContains(script, "\"data-p-args-click\", (rt.evaluate(");
+    try expectContains(script, "\"e_Rows_1\", (publr_state.text(arena)), { \"index\": index, \"item\": item, })");
+
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Rows.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    try expectContains(try program.storesFile(a), "remove(...JSON.parse(context.el.getAttribute(`data-p-args-${context.event.type}`) || \"[]\"))");
+}
+
+test "closed gap: a non-empty array literal as a state's first value" {
+    // An island's own list to start from: texts, or objects of the same fields.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const texts =
+        \\import { Publr } from "publr-jsx";
+        \\export function Tags() {
+        \\  const state = Publr.reactive({ tags: ["a", "b"] });
+        \\  return <ul>{state.tags.map((tag) => <li>{tag}</li>)}</ul>;
+        \\}
+    ;
+    try expectContains(try lowersWithoutEngine(a, "Tags", texts), "for (@as([]const []const u8, &.{ \"a\", \"b\", }), 0..) |tag, ");
+    _ = try lowersScript(a, "Tags", texts);
+
+    const objects =
+        \\import { Publr } from "publr-jsx";
+        \\export function Rows() {
+        \\  const state = Publr.reactive({ rows: [{ name: "a", count: 1, on: true }, { count: 2, name: "b", on: false }] });
+        \\  return <ul>{state.rows.map((row) => <li hidden={!row.on}>{row.name} {row.count}</li>)}</ul>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "Rows", objects);
+    try expectContains(code, "pub const Literal_1Item = struct {");
+    try expectContains(code, "@as([]const Literal_1Item, &.{ .{ .name = \"a\", .count = @as(f64, 1), .on = true, }, .{ .name = \"b\", .count = @as(f64, 2), .on = false, }, })");
+    const script = try lowersScript(a, "Rows", objects);
+    try expectContains(script, "const $t2 = [{ \"name\": \"a\", \"count\": 1, \"on\": true, }, { \"name\": \"b\", \"count\": 2, \"on\": false, }, ];");
+
+    try rejects(a, "Mixed",
+        \\import { Publr } from "publr-jsx";
+        \\export function Mixed() {
+        \\  const state = Publr.reactive({ rows: [{ name: "a" }, { label: "b" }] });
+        \\  return <ul>{state.rows.map((row) => <li>{row.name}</li>)}</ul>;
+        \\}
+    , "an array literal's objects must have the same fields");
+}
+
+test "closed gap: an object literal of texts in a component's body is a map" {
+    // `const labels: Record<string, string> = { … }; … {labels[kind]}`.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\export function Label({ kind = "a" }: { kind?: string }) {
+        \\  const labels: Record<string, string> = { a: "Ready", b: "Sent" };
+        \\  return <p>{labels[kind] ?? "Unknown"}</p>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "Label", source);
+    try expectContains(code, "if (std.mem.eql(u8, publr_key_");
+    try expectContains(code, "break :publr_lookup_");
+    _ = try lowersScript(a, "Label", source);
+}
+
+/// As an installed plugin's views are lowered: no engine, so every expression lowers or the
+/// lowering refuses it.
+fn compileWithoutEngine(a: std.mem.Allocator, sources: []const [2][]const u8, which: []const u8) ![]const u8 {
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    for (sources) |pair| {
+        try irs.append(a, try pjsx.compiler.createPjsxModule(a, pair[1], pair[0], .{}));
+    }
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    return program.listing(a, which) catch |e| {
+        std.debug.print("\n{s} pjsx diagnostic: {s}\n", .{ which, pjsx.lastError() });
+        return e;
+    };
+}
+
+const button_source =
+    \\export type ButtonProps = { tone?: "neutral" | "error"; onClick?: (event: MouseEvent) => void; children?: JSX.Element };
+    \\export function Button({ onClick, children }: ButtonProps) {
+    \\  return <button type="button" onClick={onClick}>{children}</button>;
+    \\}
+;
+
+const layout_source =
+    \\export function Layout({ title, meta, children }: { title: string; meta?: JSX.Element; children?: JSX.Element }) {
+    \\  return <main><h1>{title}</h1>{meta}<section>{children}</section></main>;
+    \\}
+;
+
+test "closed gap: a row's arrow hands its values to an action through a component" {
+    // parcel_lockers' compartments: `<Button onClick={() => remove(one.id)}>` in a table row.
+    // The component's root carries the arguments, as it carries any `data-*`.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compileWithoutEngine(a, &.{
+        .{ "Button.ptsx", button_source },
+        .{
+            "Rows.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Button } from "./Button.ptsx";
+            \\export function Rows({ rows }: { rows: Array<{ id: string; label: string }> }) {
+            \\  const state = Publr.reactive({ rows: rows });
+            \\  const remove = (id: string) => {
+            \\    state.rows = state.rows.filter((one) => one.id !== id);
+            \\  };
+            \\  return <ul>{state.rows.map((one) => <li><Button onClick={() => remove(one.id)}>{one.label}</Button></li>)}</ul>;
+            \\}
+        },
+    }, "Rows");
+    try expectContains(code, ".{ .name = \"data-p-args-click\", .value = (try std.json.Stringify.valueAlloc(arena, .{ one.id, }, .{})) }");
+    try expectContains(code, ".onClick = \"rows::remove\"");
+}
+
+test "closed gap: a text fills an enum prop by its tag" {
+    // `<Status tone={row.tone}>`, the tone a text the plugin wrote.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compileWithoutEngine(a, &.{
+        .{ "Button.ptsx", button_source },
+        .{
+            "Tones.ptsx",
+            \\import { Button } from "./Button.ptsx";
+            \\export function Tones({ rows }: { rows: Array<{ tone: string; label: string }> }) {
+            \\  return <div>{rows.map((row) => <Button tone={row.tone}>{row.label}</Button>)}</div>;
+            \\}
+        },
+    }, "Tones");
+    try expectContains(code, "if (std.mem.eql(u8, publr_text_");
+    try expectContains(code, "\"error\")) break :publr_tag_");
+    try expectContains(code, "break :publr_tag_");
+    try expectContains(code, "null; })");
+}
+
+test "closed gap: a list's filter, some, find and a list of texts' join lower without the engine" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "Lists",
+        \\export function Lists({ rows, tags }: { rows: Array<{ id: string; free: boolean }>; tags: string[] }) {
+        \\  const free = rows.filter((one) => one.free);
+        \\  const later = rows.filter((one, at) => at > 0 && !one.free);
+        \\  const first = rows.find((one) => one.free);
+        \\  return <div>
+        \\    <p>{free.length} {later.length}</p>
+        \\    {rows.some((one) => one.free) && <p>Some free</p>}
+        \\    {rows.every((one) => one.free) && <p>All free</p>}
+        \\    {first && <p>{first.id}</p>}
+        \\    <p>{tags.join(", ")}</p>
+        \\  </div>;
+        \\}
+    );
+    try expectContains(code, "try arena.alloc(std.meta.Elem(@TypeOf(publr_all_");
+    try expectContains(code, "@floatFromInt(publr_at_");
+    try expectContains(code, "@as(?std.meta.Elem(@TypeOf(");
+    try expectContains(code, "(try std.mem.join(arena, \", \", props.tags))");
+}
+
+test "closed gap: a read and a write through publr/operations in a component's body" {
+    // booking's page: `const read = query(…)` beside the state; only the browser runs it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "Booked",
+        \\import { Publr } from "publr-jsx";
+        \\import { call, query } from "publr/operations";
+        \\export function Booked({ booking }: { booking: { id: string; state: string } }) {
+        \\  const state = Publr.reactive({ booking: booking });
+        \\  const read = query("booking.get", () => ({ booking: state.booking.id }), { seeded: true });
+        \\  const cancelling = call("booking.cancel");
+        \\  Publr.effect(() => {
+        \\    if (read.value) state.booking = read.value;
+        \\  });
+        \\  const cancel = () => {
+        \\    cancelling({ booking: state.booking.id });
+        \\  };
+        \\  return <div><p>{state.booking.state}</p><button onClick={cancel}>Cancel</button></div>;
+        \\}
+    );
+    try expectContains(code, "props.booking.state");
+}
+
+test "closed gap: an empty list in a conditional takes the other arm's rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "Maybe",
+        \\export function Maybe({ rows, hidden }: { rows: Array<{ id: string }>; hidden: boolean }) {
+        \\  const shown = hidden ? [] : rows;
+        \\  return <ul>{shown.map((row) => <li>{row.id}</li>)}</ul>;
+        \\}
+    );
+    try expectContains(code, "(if (props.hidden) @as(@TypeOf(props.rows), &.{}) else props.rows)");
+}
+
+test "closed gap: a page's store sits on its layout's root, around every part it fills" {
+    // A page drawn by a layout, its state read in `meta` and in its children alike: the
+    // store goes on the element the layout opens first, so both are inside it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compileWithoutEngine(a, &.{
+        .{ "Layout.ptsx", layout_source },
+        .{
+            "Page.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Layout } from "./Layout.ptsx";
+            \\export function Page({ booking }: { booking: { status: string } }) {
+            \\  const state = Publr.reactive({ booking: booking, open: false });
+            \\  const toggle = () => {
+            \\    state.open = !state.open;
+            \\  };
+            \\  return <Layout title="Booking" meta={<span>{state.booking.status}</span>}>
+            \\    <button onClick={toggle}>Open</button>
+            \\    <button onClick={toggle}>Close</button>
+            \\  </Layout>;
+            \\}
+        },
+    }, "Page");
+    try expectContains(code, "rt.RootAttributeWriter.written(w, store_attributes_");
+    try expectContains(code, "writeAll(\" data-p-store=\\\"page\\\" data-p=\\\"{&quot;booking&quot;:\");");
+    try expectContains(code, "Layout.render((&store_writer_");
+}
+
+test "a call the render cannot run names itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ir = try pjsx.compiler.createPjsxModule(a,
+        \\const shout = (text: string) => text;
+        \\export function Loud({ title }: { title: string }) {
+        \\  return <p>{title.padStart(4, " ")}</p>;
+        \\}
+    , "Loud.ptsx", .{});
+    var program = try pjsx.targets.zig.Program.init(a, &.{ir});
+    try std.testing.expectError(error.Pjsx, program.listing(a, "Loud"));
+    try expectContains(pjsx.lastError(), "the call padStart(…) is not lowered here");
+}
+
+test "closed gap: a component taking its props whole hands the ones its handlers read to the browser" {
+    // affiliates' page: `(props: AffiliatesOneProps)`, a handler reading `props.id`.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\export function Whole(props: { id: string; name: string }) {
+        \\  const state = Publr.reactive({ said: "" });
+        \\  const save = () => {
+        \\    state.said = props.id;
+        \\  };
+        \\  return <div><p>{props.name}</p><button onClick={save}>{state.said}</button></div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "Whole", source);
+    try expectContains(code, "&quot;$id&quot;:");
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Whole.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "Publr.createLocalStore(\"whole\", ({ props }) => {");
+    try std.testing.expect(std.mem.indexOf(u8, stores, "const props = undefined;") == null);
 }

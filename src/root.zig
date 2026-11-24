@@ -41,6 +41,7 @@ const minify_module = @import("minify.zig");
 const targets_dom_module = @import("targets/dom_target.zig");
 const targets_zig_module = @import("targets/zig.zig");
 const targets_plugins_module = @import("targets/plugins.zig");
+const targets_render_js_module = @import("targets/render_js.zig");
 
 /// `error.Pjsx` (a compile diagnostic, see `lastError`) or `error.OutOfMemory`.
 pub const Error = err_module.Error;
@@ -174,6 +175,13 @@ pub const targets = struct {
         pub const Program = targets_zig_module.Program;
         pub const ZigOutput = targets_zig_module.ZigOutput;
     };
+    /// The `zig` target's render written as JavaScript, for a host with a script engine and
+    /// no compiler.
+    pub const render_js = struct {
+        pub const programFile = targets_render_js_module.programFile;
+        pub const moduleScript = targets_render_js_module.module_script;
+        pub const runtime = targets_render_js_module.runtime;
+    };
     pub const plugins = struct {
         pub const zigTarget = targets_plugins_module.zigTarget;
         pub const ZigTarget = targets_plugins_module.ZigTarget;
@@ -187,11 +195,12 @@ pub const targets = struct {
 test {
     // Pull every source file's inline tests into the unit-test build.
     inline for (.{
-        ast_module,       err_module,          util_module,            lexer_module,
-        parser_module,    canonicalize_module, js_module,              analyze_module,
-        transform_module, strip_types_module,  dom_module,             compiler_module,
-        minify_module,    targets_dom_module,  targets_plugins_module, targets_zig_module,
-        store_module,     portable,            semantics,              @import("early_returns.zig"),
+        ast_module,               err_module,          util_module,            lexer_module,
+        parser_module,            canonicalize_module, js_module,              analyze_module,
+        transform_module,         strip_types_module,  dom_module,             compiler_module,
+        minify_module,            targets_dom_module,  targets_plugins_module, targets_zig_module,
+        store_module,             portable,            semantics,              @import("early_returns.zig"),
+        targets_render_js_module,
     }) |module| std.testing.refAllDecls(module);
 }
 

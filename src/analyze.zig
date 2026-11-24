@@ -1281,6 +1281,12 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
             continue;
         }
 
+        // A class is a helper the actions use (an error they throw), carried as a function is.
+        if (declaration.type == .ClassDeclaration and declaration.id != null) {
+            try module_statements.append(allocator, declaration);
+            continue;
+        }
+
         if (declaration.type == .ExpressionStatement and isPublrCall(declaration.expression, "effect")) {
             try module_statements.append(allocator, declaration);
         }

@@ -215,6 +215,15 @@ pub const DeclarationIR = struct {
     /// through another helper: it runs only inside the module's own store, so no island may
     /// import it.
     store_bound: bool = false,
+
+    /// A helper the module's islands and stores may carry: bound to no store, and not a
+    /// component (a capitalised function); a class is a helper whatever its name.
+    pub fn shared(declaration: DeclarationIR) bool {
+        std.debug.assert(declaration.name.len > 0);
+
+        if (declaration.store_bound) return false;
+        return !std.ascii.isUpper(declaration.name[0]) or std.mem.startsWith(u8, declaration.code, "class ");
+    }
 };
 
 pub const ImportNameIR = struct {
@@ -682,6 +691,71 @@ fn attributeIR(allocator: Allocator, attribute: *Node, parsed: *const analyze.Pa
     };
 }
 
+/// `onClick={() => remove(index)}` on an element or a component, `remove` a reactive action: the event names
+/// the action, as `onClick={remove}` does, and `data-p-args-click` carries the arguments as
+/// JSON (`JSON.stringify([index])`), drawn by the server and bound in a list's rows, which
+/// the store's action reads back (`analyze.referencedActions`, mode `arguments`). Null for
+/// any other attribute.
+fn argumentEventIR(allocator: Allocator, attribute: *Node, parsed: *const analyze.ParsedModule, index: usize) Error!?[2]AttributeIR {
+    if (attribute.type != .JSXAttribute) return null;
+    const name_node = attribute.name_node orelse return null;
+    if (name_node.type != .JSXIdentifier or !util.isEventProp(name_node.name)) return null;
+    const value_node = attribute.value_node orelse return null;
+    if (value_node.type != .JSXExpressionContainer) return null;
+    const call = analyze.arrowCall(value_node.expression.?) orelse return null;
+    const callee = call.callee.?;
+    if (callee.type != .Identifier or call.arguments.len == 0) return null;
+    const reactive = parsed.component.reactive orelse return null;
+    if (!util.containsString(reactive.argument_actions, callee.name)) return null;
+    const descriptor = try util.eventDescriptor(allocator, name_node.name);
+    if (std.mem.indexOfScalar(u8, descriptor, '.') != null) return null;
+
+    var arguments: std.ArrayList(*const ExpressionIR) = .empty;
+    for (call.arguments) |argument| try arguments.append(allocator, try expressionIR(allocator, argument, parsed));
+    const stringify = try box(allocator, .{
+        .member = .{
+            .object = try box(allocator, .{
+                .reference = .{
+                    .name = "JSON",
+                    .source = .local,
+                },
+            }),
+            .property = .{
+                .string = "stringify",
+            },
+        },
+    });
+    const encoded = try box(allocator, .{
+        .call = .{
+            .callee = stringify,
+            .arguments = try allocator.dupe(*const ExpressionIR, &.{try box(allocator, .{
+                .array = .{
+                    .items = try arguments.toOwnedSlice(allocator),
+                },
+            })}),
+        },
+    });
+    return .{
+        .{
+            .attribute = .{
+                .name = name_node.name,
+                .form = .expression,
+                .value = try expressionIR(allocator, callee, parsed),
+                .action_name = callee.name,
+                .source_index = index,
+            },
+        },
+        .{
+            .attribute = .{
+                .name = try std.fmt.allocPrint(allocator, "data-p-args-{s}", .{descriptor}),
+                .form = .expression,
+                .value = encoded,
+                .source_index = index,
+            },
+        },
+    };
+}
+
 fn childrenIR(allocator: Allocator, children: []*Node, parsed: *const analyze.ParsedModule) Error![]const *const NodeIR {
     var out: std.ArrayList(*const NodeIR) = .empty;
     for (children) |child| {
@@ -717,6 +791,11 @@ fn nodeIR(allocator: Allocator, node: *Node, parsed: *const analyze.ParsedModule
         const opening = value.opening_element.?;
         var attributes: std.ArrayList(AttributeIR) = .empty;
         for (opening.attributes, 0..) |attribute, index| {
+            // On a component the arguments ride onto its root, as any `data-*` does.
+            if (try argumentEventIR(allocator, attribute, parsed, index)) |pair| {
+                try attributes.appendSlice(allocator, &pair);
+                continue;
+            }
             var attr = try attributeIR(allocator, attribute, parsed);
             switch (attr) {
                 inline else => |*entry| entry.source_index = index,
@@ -1091,14 +1170,14 @@ fn sharedCode(allocator: Allocator, declarations: []const DeclarationIR) Error!?
     if (declarations.len == 0) return null;
     var parts: std.ArrayList([]const u8) = .empty;
     for (declarations) |declaration| {
-        if (std.ascii.isUpper(declaration.name[0]) or declaration.store_bound) continue;
+        if (!declaration.shared()) continue;
         try parts.append(allocator, declaration.code);
     }
     if (parts.items.len == 0) return null;
     return try std.mem.join(allocator, "\n", parts.items);
 }
 
-/// A module's top-level functions and constants other than its component and its
+/// A module's top-level functions, classes and constants other than its component and its
 /// state, each as type-stripped JS.
 fn moduleDeclarations(allocator: Allocator, parsed: *const analyze.ParsedModule, filename: []const u8) Error![]const DeclarationIR {
     const src = parsed.canonical;
@@ -1107,7 +1186,7 @@ fn moduleDeclarations(allocator: Allocator, parsed: *const analyze.ParsedModule,
     for (parsed.program.statements) |statement| {
         const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
         const name: ?[]const u8 = switch (declaration.type) {
-            .FunctionDeclaration => if (declaration.id) |id| id.name else null,
+            .FunctionDeclaration, .ClassDeclaration => if (declaration.id) |id| id.name else null,
             .VariableDeclaration => if (declaration.declarations.len == 1 and declaration.declarations[0].id.?.type == .Identifier)
                 declaration.declarations[0].id.?.name
             else

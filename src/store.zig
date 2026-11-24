@@ -345,6 +345,17 @@ pub const BrowserPropRead = struct {
 
 /// The props `reactive`'s module statements read, each once, in the order first read; `ctx`
 /// and actions travel their own ways.
+/// The prop `props.<name>` reads, `props` the component's props taken whole; null for
+/// anything else.
+fn wholePropsRead(node: *Node, bindings: *const Bindings) ?[]const u8 {
+    if (node.computed) return null;
+    const object = node.object orelse return null;
+    const property = node.property orelse return null;
+    if (object.type != .Identifier or property.type != .Identifier) return null;
+    const prop_name = bindings.get(object.name) orelse return null;
+    return if (eql(prop_name, "$props")) property.name else null;
+}
+
 pub fn browserPropReads(a: Allocator, reactive: *const ReactiveBinding, bindings: *const Bindings) Allocator.Error![]const BrowserPropRead {
     var found: std.ArrayList(BrowserPropRead) = .empty;
     for (reactive.local_statements) |statement| try collectPropReads(a, statement, reactive, bindings, &found);
@@ -378,6 +389,16 @@ fn collectPropReads(
             return;
         },
         .MemberExpression => {
+            // `props.id`, a component taking its props whole: the prop `id` rides in the seed.
+            if (wholePropsRead(node, bindings)) |prop_name| {
+                for (found.items) |read| if (eql(read.prop_name, prop_name)) return;
+                try found.append(a, .{
+                    .prop_name = prop_name,
+                    .binding = node.object.?.name,
+                    .node = node,
+                });
+                return;
+            }
             if (node.object) |object| try collectPropReads(a, object, reactive, bindings, found);
             if (node.computed) if (node.property) |property| try collectPropReads(a, property, reactive, bindings, found);
             return;
@@ -517,6 +538,17 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
             try prop_fallbacks.append(a, try fmt(a, "const {s} = Publr.ctx;", .{binding}));
             continue;
         }
+        // Props taken whole: the factory's own `props`, the seed's `$<prop>`s in it.
+        if (eql(prop_name, "$props")) {
+            var read_whole = false;
+            for (browser_props) |read| read_whole = read_whole or eql(read.binding, binding);
+            if (!read_whole) {
+                try prop_fallbacks.append(a, try fmt(a, "const {s} = {{}};", .{binding}));
+            } else if (!eql(binding, "props")) {
+                try prop_fallbacks.append(a, try fmt(a, "const {s} = props ?? {{}};", .{binding}));
+            }
+            continue;
+        }
         const field = parsed.schema.get(prop_name);
         const fallback = schemaFallback(field, null);
         const code = if (fallback == .undefined) "undefined" else try fallback.toJson(a);
@@ -555,7 +587,7 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
     var action_parts: StringList = .empty;
     for (reactive.actions) |name| {
         try action_parts.append(a, if (util.containsString(reactive.argument_actions, name))
-            try fmt(a, "{s}: (_dataset, context) => context?.event && {s}(...JSON.parse(decodeURIComponent(_dataset[`pArgs${{context.event.type[0].toUpperCase()}}${{context.event.type.slice(1)}}`] || \"%5B%5D\")))", .{ try jsonString(a, name), name })
+            try fmt(a, "{s}: (_dataset, context) => context?.event && {s}(...JSON.parse(context.el.getAttribute(`data-p-args-${{context.event.type}}`) || \"[]\"))", .{ try jsonString(a, name), name })
         else
             try fmt(a, "{s}: (_dataset, context) => context?.event && {s}(context.event)", .{ try jsonString(a, name), name }));
     }

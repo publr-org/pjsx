@@ -169,6 +169,16 @@ pub fn render_to_string(arena: std.mem.Allocator, node: Node) ![]const u8 {
     return out.written();
 }
 
+test "a text is cased over the Latin letters, Polish ones included" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("ŁÓDŹ ŻÓŁW ÉTÉ", cased(arena, "łódź żółw été", true));
+    try std.testing.expectEqualStrings("łódź żółw été", cased(arena, "ŁÓDŹ ŻÓŁW ÉTÉ", false));
+    try std.testing.expectEqualStrings("a b", trimmed(" a b \n"));
+}
+
 test "a block node streams into the writer it is given and knows when it is empty" {
     const Body = struct {
         fn render(cap: anytype, w: *std.Io.Writer, arena: std.mem.Allocator, family: ?*const Family) anyerror!void {
@@ -781,6 +791,48 @@ pub fn initials(arena: std.mem.Allocator, name: []const u8) []const u8 {
     return result;
 }
 
+/// `text.toUpperCase()` / `toLowerCase()` over the Latin letters (ASCII, Latin-1 and
+/// Latin Extended-A: `łódź` is `ŁÓDŹ`); any other character passes through as it is.
+pub fn cased(arena: std.mem.Allocator, text: []const u8, upper: bool) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var view = std.unicode.Utf8View.init(text) catch return text;
+    var iterator = view.iterator();
+    while (iterator.nextCodepoint()) |code| {
+        var buffer: [4]u8 = undefined;
+        const mapped = latin_cased(code, upper);
+        const len = std.unicode.utf8Encode(mapped, &buffer) catch return text;
+        out.appendSlice(arena, buffer[0..len]) catch return text;
+    }
+    return out.items;
+}
+
+fn latin_cased(code: u21, upper: bool) u21 {
+    if (code < 0x80) {
+        const char: u8 = @intCast(code);
+        return if (upper) std.ascii.toUpper(char) else std.ascii.toLower(char);
+    }
+    // Latin-1: À-Þ and à-þ, 0x20 apart, without × and ÷.
+    if (code >= 0xC0 and code <= 0xFE and code != 0xD7 and code != 0xF7) {
+        const is_upper = code <= 0xDE;
+        if (upper and !is_upper and code != 0xDF) return code - 0x20;
+        if (!upper and is_upper) return code + 0x20;
+        return code;
+    }
+    // Latin Extended-A: pairs, the capital first, except Ĺ-ň and Ź-ž, the capital odd.
+    if (code >= 0x0100 and code <= 0x017E and code != 0x0130 and code != 0x0131 and code != 0x0138 and code != 0x0149) {
+        const odd_capital = (code >= 0x0139 and code <= 0x0148) or (code >= 0x0179 and code <= 0x017E);
+        const is_upper = if (odd_capital) code % 2 == 1 else code % 2 == 0;
+        if (upper and !is_upper) return code - 1;
+        if (!upper and is_upper) return code + 1;
+    }
+    return code;
+}
+
+/// `text.trim()`: JavaScript's whitespace off both ends.
+pub fn trimmed(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n\x0b\x0c");
+}
+
 /// Gravatar image URL for an email: MD5 of the lowercased,
 /// whitespace-stripped address, with `d=blank` so addresses without a
 /// Gravatar resolve to a transparent image. Mirrors the publr-dom
@@ -1139,6 +1191,17 @@ pub const RootAttributeWriter = struct {
     name: []const u8,
     value: ?[]const u8,
     phase: enum { before, tag, done } = .before,
+    /// `name` is attributes already written, escaped (` data-p-store="a" data-p="{…}"`).
+    written_attributes: bool = false,
+
+    /// Attributes already written and escaped, put on the first opening tag as they are.
+    pub fn written(target: *std.Io.Writer, attributes: []const u8) RootAttributeWriter {
+        std.debug.assert(attributes.len == 0 or attributes[0] == ' ');
+
+        var out = init(target, attributes, null);
+        out.written_attributes = true;
+        return out;
+    }
 
     pub fn init(target: *std.Io.Writer, name: []const u8, value: ?[]const u8) RootAttributeWriter {
         return .{
@@ -1175,6 +1238,11 @@ pub const RootAttributeWriter = struct {
                 if (byte == '<') self.phase = .tag;
             } else if (std.ascii.isWhitespace(byte) or byte == '>' or byte == '/') {
                 try self.target.writeAll(bytes[0..index]);
+                if (self.written_attributes) {
+                    try self.target.writeAll(self.name);
+                    self.phase = .done;
+                    return self.target.writeAll(bytes[index..]);
+                }
                 try self.target.print(" {s}", .{self.name});
                 if (self.value) |value| {
                     try self.target.writeAll("=\"");

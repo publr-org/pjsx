@@ -1305,8 +1305,9 @@ test "primitive arrays and closed unions remain typed in the zig target" {
     try expectContains(zig_out, "if ((props.defaultValue == .string)) try w.writeAll(\" data-named\");");
     try expectContains(zig_out, "for (props.units) |unit| {");
 
-    // Array literals filling component props are not lowered — loudly.
-    try std.testing.expectError(error.Pjsx, zigErrorSet(arena.a(), &.{
+    // An array literal of texts fills a component's list prop.
+    var callers: std.ArrayList(*const compiler.ModuleIR) = .empty;
+    for ([_][2][]const u8{
         .{
             "ValuePreview.ptsx",
             \\export const valuePreviewProps = {
@@ -1324,8 +1325,9 @@ test "primitive arrays and closed unions remain typed in the zig target" {
             \\  return <ValuePreview units={["px", "%"]} />;
             \\}
         },
-    }, "Caller"));
-    try expectEqualStrings("Caller: a non-empty array literal is not lowered", pjsx.lastError());
+    }) |pair| try callers.append(arena.a(), try createPjsxModule(arena.a(), pair[1], pair[0], .{}));
+    const program = try pjsx.targets.zig.Program.init(arena.a(), callers.items);
+    try expectContains(try program.lower(arena.a(), "Caller"), ".units = @as([]const []const u8, &.{ \"px\", \"%\", })");
 }
 
 test "closed union narrowing lowers to tagged-union payload access" {
