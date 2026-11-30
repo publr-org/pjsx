@@ -1952,3 +1952,32 @@ test "closed gap: a view's ctx reads and writes, typed as Publr's admin types th
     try expectContains(code, "data-p-bind=\\\"disabled:$e_CtxCount_");
     try expectContains(code, "rt.escape(w, \"not yet\");");
 }
+
+test "closed gap: an item read by a plain index past either end fails the render, naming the read" {
+    // `entries[i].x` throws a TypeError in JavaScript; on the server the render fails with an
+    // error naming the read, and never reads past the slice.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sources: []const [2][]const u8 = &.{
+        .{
+            "Pager.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\export const state = Publr.reactive({ at: 0 });
+            \\export const next = () => {
+            \\  state.at = state.at + 1;
+            \\};
+            \\export function Pager({ entries }: { entries: Array<{ id: string; href: string }> }) {
+            \\  return <div>
+            \\    <a href={entries[0].href}>First</a>
+            \\    <a href={entries[state.at].href}>This</a>
+            \\    <button onClick={next}>Next</button>
+            \\  </div>;
+            \\}
+        },
+    };
+    for ([_][]const u8{ try compileWithoutEngine(a, sources, "Pager"), try compile(a, sources, "Pager") }) |code| {
+        try expectContains(code, "(try rt.item_in(props.entries, @as(f64, 0), error.@\"entries[0] has no item at that index\"))");
+        try std.testing.expect(std.mem.indexOf(u8, code, "props.entries[") == null);
+    }
+}

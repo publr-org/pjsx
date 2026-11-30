@@ -1272,8 +1272,8 @@ test "local aliases of structured props resolve inside portable JSX" {
     ;
     const zig_out = try zigCode(arena.a(), alias_source, "alias.ptsx");
 
-    try expectContains(zig_out, "if (props.parts[@intFromFloat(@as(f64, 0))].enabled)");
-    try expectContains(zig_out, "try rt.escape(w, props.parts[@intFromFloat(@as(f64, 0))].label);");
+    try expectContains(zig_out, "if ((try rt.item_in(props.parts, @as(f64, 0), error.@\"parts[0] has no item at that index\")).enabled)");
+    try expectContains(zig_out, "try rt.escape(w, (try rt.item_in(props.parts, @as(f64, 0), error.@\"parts[0] has no item at that index\")).label);");
 }
 
 test "primitive arrays and closed unions remain typed in the zig target" {

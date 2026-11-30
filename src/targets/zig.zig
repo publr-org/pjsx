@@ -6488,14 +6488,18 @@ const Generator = struct {
                 if (member.property != .string) {
                     // `items?.[i]`: the item, or null past either end.
                     if (member.optional) if (try gen.bounded_item(e)) |item| return item;
-                    // `items[i]`: indexing a struct-array by an integer.
+                    // `items[i]`: indexing a struct-array by an integer. Past either end
+                    // JavaScript throws reading the missing item, so the render fails with an
+                    // error naming the expression; it never reads past the slice.
                     if (object.type == .array) {
                         const index = try gen.member_index(member.property);
                         if (index.type != .number) {
                             return gen.fail("an array index must be an integer, got a {s}", .{@tagName(index.type)});
                         }
+                        const source = if (expression_js.printable(e)) try expression_js.print(gen.arena, e) else "a list's item";
+                        const failure = try std.fmt.allocPrint(gen.arena, "{s} has no item at that index", .{source});
                         return .{
-                            .code = try std.fmt.allocPrint(gen.arena, "{s}[@intFromFloat({s})]", .{ object.code, index.code }),
+                            .code = try std.fmt.allocPrint(gen.arena, "(try rt.item_in({s}, {s}, error.@{s}))", .{ object.code, index.code, try zig_string(gen.arena, failure) }),
                             .type = .{
                                 .item = object.type.array,
                             },

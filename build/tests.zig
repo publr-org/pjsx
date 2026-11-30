@@ -83,7 +83,7 @@ pub fn build(b: *std.Build, library: *std.Build.Module, amalgamation: *std.Build
         .target = library.resolved_target.?,
         .optimize = library.optimize.?,
     });
-    for ([_][]const u8{ "Changes", "Wide", "Bounds" }) |fixture| {
+    for ([_][]const u8{ "Changes", "Wide", "Bounds", "Index" }) |fixture| {
         const lower = b.addRunArtifact(lowering);
         lower.addArg(fixture);
         const lowered = lower.addOutputFileArg(b.fmt("{s}.zig", .{fixture}));

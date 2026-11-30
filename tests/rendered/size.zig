@@ -1,10 +1,12 @@
 //! Rendered pages against their data. A list read by many bindings is written once, so the
 //! page grows with the list, not with the list times the bindings that read it; an item read
-//! past either end of its list is absent, as JavaScript reads it.
+//! past either end of its list is absent, as JavaScript reads it, and an item read by a plain
+//! index past either end fails the render with an error naming the read, where JavaScript throws.
 const std = @import("std");
 const Changes = @import("Changes");
 const Wide = @import("Wide");
 const Bounds = @import("Bounds");
+const Index = @import("Index");
 
 fn Entry(comptime View: type) type {
     return std.meta.Elem(@FieldType(View.Props, "entries"));
@@ -80,4 +82,16 @@ test "an item read before the start, past the end or at no whole index is absent
     const two = try rendered(arena, Bounds, 2);
     try expectContains(two, "<p class=\"second\">change-1</p><p class=\"half\">none</p>");
     try expectContains(two, "change-1 after change-0");
+}
+
+test "an item read by a plain index past either end fails the render, naming the read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const two = try rendered(arena, Index, 2);
+    try expectContains(two, "<p class=\"second\">change-1</p>");
+    try expectContains(two, "change-1 is Page 1 changed its title");
+    for ([_]u32{ 0, 1 }) |count| {
+        try std.testing.expectError(error.@"entries[1] has no item at that index", rendered(arena, Index, count));
+    }
 }

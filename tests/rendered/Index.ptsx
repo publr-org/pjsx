@@ -1,0 +1,13 @@
+// Items read with a plain index: JavaScript throws past either end, so the render fails.
+export function Index({ entries }: { entries: Array<{ id: string; title: string; tab: string; href: string }> }) {
+  return (
+    <div>
+      <p class="second">{entries[1].id}</p>
+      <ul>
+        {entries.map((entry, index) => (
+          <li>{entry.id} is {entries[index].title}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}

@@ -572,6 +572,13 @@ pub fn item_at(list: anytype, at: f64) ?std.meta.Elem(@TypeOf(list)) {
     return list[@intFromFloat(at)];
 }
 
+/// `list[at]` read where JavaScript would throw a TypeError on the missing item (`list[at].x`):
+/// the item, or `failure`, the error naming the expression, when `at` is past either end or
+/// not a whole number. The render fails with it and the page answers an error.
+pub fn item_in(list: anytype, at: f64, comptime failure: anytype) @TypeOf(failure)!std.meta.Elem(@TypeOf(list)) {
+    return item_at(list, at) orelse failure;
+}
+
 /// Joins the present, non-empty values with `sep`; null when none is.
 pub fn join_optionals(arena: std.mem.Allocator, values: []const ?[]const u8, sep: []const u8) ?[]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
