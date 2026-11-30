@@ -4021,21 +4021,39 @@ const Generator = struct {
     }
 
     /// `save.isPending`, `save.error`, … on `const save = call(…)`: on the server the
-    /// write is as it is before anyone calls it, not pending, no error and no value.
-    fn idle_write(gen: *Generator, member: anytype) Error!?Lowered {
+    /// write is as it is before anyone calls it, not pending, no error and no value. A read
+    /// (`const listed = query(…)`) is as its first answer leaves it: its value the answer the
+    /// server already has (`{ initial: … }`), else none, and not pending.
+    fn idle_handle(gen: *Generator, member: anytype) Error!?Lowered {
         if (member.object.* != .reference or member.property != .string) return null;
         const value = gen.browser_handle(member.object.reference.name) orelse return null;
-        if (!gen.is_write(value)) return null;
         const property = member.property.string;
+        const write = gen.is_write(value);
+        const answer = if (write) null else query_initial(value);
         if (std.mem.eql(u8, property, "isPending") or std.mem.eql(u8, property, "isError")) return .{
             .code = "false",
             .type = .boolean,
         };
-        if (std.mem.eql(u8, property, "error") or std.mem.eql(u8, property, "value")) return .{
+        if (!write and std.mem.eql(u8, property, "isLoaded")) return .{
+            .code = if (answer != null) "true" else "false",
+            .type = .boolean,
+        };
+        if (std.mem.eql(u8, property, "error") or (std.mem.eql(u8, property, "value") and answer == null)) return .{
             .code = "null",
             .type = .null,
         };
-        return gen.fail("a write has isPending, isError, error and value, not \"{s}\"", .{property});
+        if (std.mem.eql(u8, property, "value")) {
+            const lowered = try gen.expression(answer.?);
+            if (lowered.type.is_optional() or lowered.type == .null) return lowered;
+            // In the browser the value may be absent until the read answers.
+            const optional = lowered.type.optional() orelse return lowered;
+            return .{
+                .code = try std.fmt.allocPrint(gen.arena, "@as(?@TypeOf({s}), {s})", .{ lowered.code, lowered.code }),
+                .type = optional,
+            };
+        }
+        if (write) return gen.fail("a write has isPending, isError, error and value, not \"{s}\"", .{property});
+        return gen.fail("a read has value, isPending, isLoaded, isError and error, not \"{s}\"", .{property});
     }
 
     fn is_publr_jsx_import(gen: *Generator, local: []const u8) bool {
@@ -5263,6 +5281,9 @@ const Generator = struct {
         /// value for something it reads (a family's state from a part, a row in a
         /// list's prototype).
         server_scope: ?[]const SlotArgument,
+        /// Reads a read or a write through `publr/operations` or a view's `ctx`, which only the
+        /// browser makes: the server draws it as it stands before anything is called.
+        handle: bool = false,
     };
 
     /// The expression's slot in the current scope; null when it reads nothing
@@ -5278,8 +5299,10 @@ const Generator = struct {
 
         var pending: std.ArrayList(expression_js.Reference) = .empty;
         try pending.appendSlice(gen.arena, try expression_js.references(gen.arena, e));
-        // The reads of `e` itself, before those of the bindings it reads.
-        const direct = pending.items.len;
+        // Whether each read is made inside a function a binding holds (`add` calling `save(…)`),
+        // not by the value the expression reads (`const busy = save.isPending`).
+        var in_function: std.ArrayList(bool) = .empty;
+        try in_function.appendNTimes(gen.arena, false, pending.items.len);
         var parameters: std.ArrayList([]const u8) = .empty;
         var arguments: std.ArrayList(SlotArgument) = .empty;
         var inlined: std.ArrayList(usize) = .empty;
@@ -5290,6 +5313,7 @@ const Generator = struct {
         var server_scope: std.ArrayList(SlotArgument) = .empty;
         var servable = true;
         var carried: std.ArrayList([]const u8) = .empty;
+        var handle = false;
 
         var index: usize = 0;
         while (index < pending.items.len) : (index += 1) {
@@ -5376,11 +5400,13 @@ const Generator = struct {
                         // once, by the store's factory, whose expressions read it there and follow it.
                         const made = gen.module.bindings[at].value;
                         if (gen.calls_operations(made) or gen.calls_carried_function(made)) {
-                            // Called by a handler it reads (`add` calling `save(…)`), it is an action's.
-                            if (gen.module.wire == null or index >= direct) return null;
+                            // Called by a handler it reads (`add` calling `save(…)`), it is an action's;
+                            // a value read from it (`const busy = save.isPending`) follows it too.
+                            if (gen.module.wire == null or in_function.items[index]) return null;
                             live = true;
                             own = true;
                             servable = false;
+                            handle = true;
                             continue;
                         }
                         // A binding JavaScript cannot carry (a function with statements)
@@ -5388,7 +5414,9 @@ const Generator = struct {
                         if (!expression_js.printable(gen.module.bindings[at].value)) return null;
                         if (std.mem.indexOfScalar(usize, inlined.items, at) == null) {
                             try inlined.append(gen.arena, at);
-                            try pending.appendSlice(gen.arena, try expression_js.references(gen.arena, gen.module.bindings[at].value));
+                            const reads = try expression_js.references(gen.arena, made);
+                            try pending.appendSlice(gen.arena, reads);
+                            try in_function.appendNTimes(gen.arena, in_function.items[index] or made.* == .function, reads.len);
                         }
                         continue;
                     }
@@ -5425,6 +5453,7 @@ const Generator = struct {
             .own = own,
             .foreign = foreign_state != null,
             .server_scope = null,
+            .handle = handle,
         };
 
         std.mem.sort(usize, inlined.items, {}, std.sort.asc(usize));
@@ -5461,6 +5490,7 @@ const Generator = struct {
                     .own = own,
                     .foreign = foreign_state != null,
                     .server_scope = if (servable) server_scope.items else null,
+                    .handle = handle,
                 };
             }
         }
@@ -5483,6 +5513,7 @@ const Generator = struct {
             .own = own,
             .foreign = foreign_state != null,
             .server_scope = if (servable) server_scope.items else null,
+            .handle = handle,
         };
     }
 
@@ -5490,7 +5521,14 @@ const Generator = struct {
     /// unservable when the render holds no value for something it reads.
     fn server_value(gen: *Generator, e: *const ExpressionIR) Error!OwnInitial {
         const call = (try gen.slot_call_for(e, .run)) orelse return gen.fail("a server value for an expression that is not compiled", .{});
-        const scope = call.server_scope orelse return .unservable;
+        const scope = call.server_scope orelse {
+            // A read or a write the browser makes is drawn as it stands on the server, by the
+            // render itself where it can.
+            if (call.handle) if (gen.attempt_native(e)) |lowered| return .{
+                .lowered = lowered,
+            } else |failure| if (failure == error.OutOfMemory) return failure;
+            return .unservable;
+        };
         var fields: std.Io.Writer.Allocating = .init(gen.arena);
         for (scope) |field| try fields.writer.print(" .{f} = {s},", .{ std.zig.fmtId(field.name), field.value });
         gen.arena_used = true;
@@ -6412,13 +6450,15 @@ const Generator = struct {
                 if (is_publr_request(member)) {
                     return gen.request_root();
                 }
-                if (try gen.idle_write(member)) |idle| return idle;
+                if (try gen.idle_handle(member)) |idle| return idle;
                 // `entries[at]?.title`: the item read as JavaScript reads it, null past either
                 // end, so the chain ends there.
                 const object = if (member.optional)
                     try gen.bounded_item(member.object) orelse try gen.expression(member.object)
                 else
                     try gen.expression(member.object);
+                // `a?.b` on a value that is not there (a read with no answer yet) is not there.
+                if (member.optional and object.type == .null) return object;
                 // `a?.b` on a value the types say is there reads it; on one that may be
                 // missing it is the engine's.
                 if (member.optional and object.type == .opt_item and member.property == .string) {
@@ -7548,6 +7588,17 @@ fn find_field(fields: []const Field, name: []const u8) ?Field {
 fn string_of_literal(e: *const ExpressionIR) ?[]const u8 {
     if (e.* != .literal) return null;
     return if (e.literal == .string) e.literal.string else null;
+}
+
+/// The first answer a read is handed (`query(name, input, { initial: total })`), which the
+/// server has as the page's data; null when it is handed none.
+fn query_initial(value: *const ExpressionIR) ?*const ExpressionIR {
+    const arguments = value.call.arguments;
+    if (arguments.len < 3 or arguments[2].* != .object) return null;
+    for (arguments[2].object.fields) |field| {
+        if (std.mem.eql(u8, field.name, "initial")) return field.value;
+    }
+    return null;
 }
 
 fn constant_index(property: compiler.MemberProperty) ?i64 {

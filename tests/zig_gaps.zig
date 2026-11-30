@@ -1841,3 +1841,114 @@ test "closed gap: an item read with ?. past either end of its list is absent" {
         try std.testing.expect(std.mem.indexOf(u8, code, "props.entries[") == null);
     }
 }
+
+test "closed gap: a value read from a write follows it in the browser" {
+    // The notes page with the write's state named first: `busy`, `label` and `either` draw
+    // idle and are the store's to follow, read from its one write.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\import { call } from "publr/operations";
+        \\export function NotesBusy({ title }: { title: string }) {
+        \\  const state = Publr.reactive({ text: "", saving: false });
+        \\  const addEntry = call("notes.add");
+        \\  const busy = addEntry.isPending;
+        \\  const either = addEntry.isPending || state.saving;
+        \\  const label = busy ? "Saving" : "Add";
+        \\  const add = () => {
+        \\    addEntry({ text: state.text });
+        \\  };
+        \\  return <div>
+        \\    <h1>{title}</h1>
+        \\    <p hidden={either}>{label}</p>
+        \\    <button disabled={busy} onClick={add}>{label}</button>
+        \\    {busy ? <span>Saving</span> : null}
+        \\  </div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "NotesBusy", source);
+    try expectContains(code, "if (false) try w.writeAll(\" disabled\");");
+    try expectContains(code, "(if (local_1) \"Saving\" else \"Add\")");
+    try expectContains(code, "data-p-show=\\\"$e_NotesBusy_");
+    try expectContains(code, "data-p-if=\\\"$e_NotesBusy_");
+    _ = try lowers(a, "NotesBusy", source);
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "NotesBusy.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    _ = try program.listing(a, "NotesBusy");
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "() => { const either = (addEntry.isPending || state.saving); return !either; },");
+    try expectContains(stores, "() => { const busy = addEntry.isPending; const label = (busy ? \"Saving\" : \"Add\"); return label; },");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stores, "call(\"notes.add\")"));
+}
+
+test "closed gap: a read through publr/operations draws the answer the server has" {
+    // A count read again after every write: its first answer is the page's `total`; a read
+    // with no first answer draws none, and neither waits on the server.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\import { query } from "publr/operations";
+        \\export function NotesCount({ total }: { total: number }) {
+        \\  const state = Publr.reactive({ text: "" });
+        \\  const counted = query("notes.count", undefined, { initial: total, seeded: true });
+        \\  const found = query("notes.find", () => ({ text: state.text }));
+        \\  const loading = found.isPending;
+        \\  return <div>
+        \\    <p class="count">{counted.value ?? 0}</p>
+        \\    <p class="found" hidden={counted.isPending}>{found.value ?? "nothing yet"}</p>
+        \\    {loading ? <span>Looking</span> : null}
+        \\    {found.isError && <p>Refused</p>}
+        \\  </div>;
+        \\}
+    ;
+    for ([_][]const u8{ try lowersWithoutEngine(a, "NotesCount", source), try lowers(a, "NotesCount", source) }) |code| {
+        try expectContains(code, "rt.write_number(w, (@as(?@TypeOf(props.total), props.total) orelse @as(f64, 0)));");
+        try expectContains(code, "rt.escape(w, \"nothing yet\");");
+        try expectContains(code, "if (false) try w.writeAll(\" hidden\");");
+        try expectContains(code, "data-p-show=\\\"$e_NotesCount_");
+        try expectContains(code, "data-p-if=\\\"$e_NotesCount_");
+    }
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "NotesCount.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    _ = try program.listing(a, "NotesCount");
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "() => (counted.value ?? 0),");
+    try expectContains(stores, "() => found.isPending,");
+    try expectContains(stores, "() => found.isError,");
+}
+
+test "closed gap: a view's ctx reads and writes, typed as Publr's admin types them, draw as they stand" {
+    // The sampler's note count: `ctx.call(…)`'s write and `ctx.query(…)`'s read, with
+    // `ctx` typed as `@publr/admin/Document.ptsx` types it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "CtxCount",
+        \\import { Publr } from "publr-jsx";
+        \\export type ViewRead = { readonly value: any; readonly isPending: boolean; readonly isLoaded: boolean; readonly isError: boolean; readonly error: unknown; refresh(): void };
+        \\export type ViewWrite = ((input: unknown) => Promise<any>) & { readonly isPending: boolean; readonly isError: boolean; readonly error: unknown; readonly value: any };
+        \\export type ViewCtx = {
+        \\  person: { name: string; email: string };
+        \\  query: (name: string, input?: () => unknown, options?: { initial?: unknown; seeded?: boolean }) => ViewRead;
+        \\  call: (name: string) => ViewWrite;
+        \\};
+        \\export function CtxCount({ total, ctx }: { total: number; ctx: ViewCtx }) {
+        \\  const state = Publr.reactive({ total: total });
+        \\  const counted = ctx.query("sampler.count", () => ({}), { seeded: true });
+        \\  const note = ctx.call("sampler.note");
+        \\  const add = () => note({ note: "from the panel" });
+        \\  return <div>
+        \\    <p>{state.total} by {ctx.person.name}</p>
+        \\    <p hidden={!counted.isLoaded}>{counted.value?.count ?? "not yet"}</p>
+        \\    <button disabled={note.isPending} onClick={add}>Add</button>
+        \\  </div>;
+        \\}
+    );
+    try expectContains(code, "if (false) try w.writeAll(\" disabled\");");
+    try expectContains(code, "data-p-bind=\\\"disabled:$e_CtxCount_");
+    try expectContains(code, "rt.escape(w, \"not yet\");");
+}
