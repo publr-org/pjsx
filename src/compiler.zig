@@ -982,7 +982,10 @@ pub fn createPjsxModule(allocator: Allocator, original_source: []const u8, filen
         const browser_props = if (r.foreign)
             &.{}
         else
-            try store.browserPropReads(allocator, &r, &parsed.component.prop_bindings);
+            try store.browserPropReads(allocator, &r, &parsed.component.prop_bindings, .{
+                .root = parsed.component.root,
+                .schema = parsed.schema,
+            });
         var seed_exprs = try allocator.alloc(SeedIR, prop_seeds.len + browser_props.len);
         for (prop_seeds, 0..) |seed, i| {
             seed_exprs[i] = .{
@@ -1006,11 +1009,29 @@ pub fn createPjsxModule(allocator: Allocator, original_source: []const u8, filen
     }
     var family: ?FamilyIR = null;
     if (parsed.family) |f| {
-        var seed_exprs = try allocator.alloc(SeedIR, f.seed_assignments.len);
+        // The lists and objects the root's live markup reads ride beside the family's seeds,
+        // as `"$<prop>"`, when the module's store is the family's (the store registration
+        // reads them the same way).
+        const carried: []const store.BrowserPropRead = if (parsed.component.reactive != null)
+            &.{}
+        else if (try store.familyAsWireBinding(allocator, parsed)) |as_wire|
+            try store.markupPropReads(allocator, &as_wire, &parsed.component.prop_bindings, .{
+                .root = parsed.component.root,
+                .schema = parsed.schema,
+            })
+        else
+            &.{};
+        var seed_exprs = try allocator.alloc(SeedIR, f.seed_assignments.len + carried.len);
         for (f.seed_assignments, 0..) |seed, i| {
             seed_exprs[i] = .{
                 .field = seed.field,
                 .value = try expressionIR(allocator, seed.value, parsed),
+            };
+        }
+        for (carried, f.seed_assignments.len..) |read, i| {
+            seed_exprs[i] = .{
+                .field = try std.fmt.allocPrint(allocator, "${s}", .{read.prop_name}),
+                .value = try expressionIR(allocator, read.node, parsed),
             };
         }
         family = .{

@@ -343,8 +343,6 @@ pub const BrowserPropRead = struct {
     node: *Node,
 };
 
-/// The props `reactive`'s module statements read, each once, in the order first read; `ctx`
-/// and actions travel their own ways.
 /// The prop `props.<name>` reads, `props` the component's props taken whole; null for
 /// anything else.
 fn wholePropsRead(node: *Node, bindings: *const Bindings) ?[]const u8 {
@@ -356,10 +354,166 @@ fn wholePropsRead(node: *Node, bindings: *const Bindings) ?[]const u8 {
     return if (eql(prop_name, "$props")) property.name else null;
 }
 
-pub fn browserPropReads(a: Allocator, reactive: *const ReactiveBinding, bindings: *const Bindings) Allocator.Error![]const BrowserPropRead {
+/// The props `reactive`'s module statements read, and the lists and objects its `markup`'s live
+/// expressions read, each once, in the order first read; `ctx` and actions travel their own ways.
+pub fn browserPropReads(
+    a: Allocator,
+    reactive: *const ReactiveBinding,
+    bindings: *const Bindings,
+    markup: ?Markup,
+) Allocator.Error![]const BrowserPropRead {
     var found: std.ArrayList(BrowserPropRead) = .empty;
     for (reactive.local_statements) |statement| try collectPropReads(a, statement, reactive, bindings, &found);
+    if (markup) |given| try collectMarkupReads(a, given.root, &.{
+        .reactive = reactive,
+        .bindings = bindings,
+        .schema = given.schema,
+    }, &found);
     return found.toOwnedSlice(a);
+}
+
+/// The lists and objects `markup`'s live expressions read, each once: what a module-level
+/// store's root carries in its seed beside the family's own.
+pub fn markupPropReads(a: Allocator, reactive: *const ReactiveBinding, bindings: *const Bindings, markup: Markup) Allocator.Error![]const BrowserPropRead {
+    var found: std.ArrayList(BrowserPropRead) = .empty;
+    try collectMarkupReads(a, markup.root, &.{
+        .reactive = reactive,
+        .bindings = bindings,
+        .schema = markup.schema,
+    }, &found);
+    return found.toOwnedSlice(a);
+}
+
+/// The component's markup, for the lists and objects its live expressions read: each rides in
+/// the seed once, and the store's expressions read it there, so no binding carries its own copy.
+pub const Markup = struct {
+    root: *Node,
+    schema: *const Schema,
+};
+
+const MarkupScope = struct {
+    reactive: *const ReactiveBinding,
+    bindings: *const Bindings,
+    schema: *const Schema,
+
+    /// Whether `name` is the state, a ref or one of the body's own bindings: what makes
+    /// an expression one the browser keeps live.
+    fn live(scope: *const MarkupScope, name: []const u8) bool {
+        if (eql(name, scope.reactive.state_name) or scope.reactive.hasRef(name)) return true;
+        if (scope.reactive.hasAction(name) or scope.bindings.get(name) != null) return false;
+        for (scope.reactive.local_statements) |statement| {
+            if (statement.type == .FunctionDeclaration) {
+                if (statement.id) |id| if (eql(id.name, name)) return true;
+                continue;
+            }
+            if (statement.type != .VariableDeclaration) continue;
+            for (statement.declarations) |declaration| {
+                const id = declaration.id orelse continue;
+                if (id.type == .Identifier and eql(id.name, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// The prop a read names when it is a list or an object, the props whole (`props.x`)
+    /// included; null for anything else.
+    fn carriedProp(scope: *const MarkupScope, node: *Node) ?[]const u8 {
+        const prop_name = if (node.type == .Identifier)
+            scope.bindings.get(node.name) orelse return null
+        else if (node.type == .MemberExpression)
+            wholePropsRead(node, scope.bindings) orelse return null
+        else
+            return null;
+        if (eql(prop_name, "$props") or eql(prop_name, "ctx")) return null;
+        const field = scope.schema.get(prop_name) orelse return null;
+        return if (field.type == .array or field.type == .object) prop_name else null;
+    }
+};
+
+/// Every expression in the markup at `node`: one that reads something live adds the lists and
+/// objects it reads to `found`.
+fn collectMarkupReads(a: Allocator, node: *Node, scope: *const MarkupScope, found: *std.ArrayList(BrowserPropRead)) Allocator.Error!void {
+    if (node.type == .JSXExpressionContainer) {
+        const expression = node.expression orelse return;
+        // A handler runs as one of the store's actions, not as an expression.
+        if (expression.isFunction()) return;
+        var reads: std.ArrayList(*Node) = .empty;
+        var live = false;
+        try collectExpressionReads(a, expression, scope, &reads, &live, found);
+        if (!live) return;
+        for (reads.items) |read| {
+            const prop_name = scope.carriedProp(read).?;
+            const binding = if (read.type == .Identifier) read.name else read.object.?.name;
+            const known = for (found.items) |item| {
+                if (eql(item.prop_name, prop_name)) break true;
+            } else false;
+            if (known) continue;
+            try found.append(a, .{
+                .prop_name = prop_name,
+                .binding = binding,
+                .node = read,
+            });
+        }
+        return;
+    }
+    for (ast.childFields(node.type)) |child_field| {
+        if (child_field[1]) {
+            for (ast.getList(node, child_field[0])) |child| {
+                if (child) |next| try collectMarkupReads(a, next, scope, found);
+            }
+        } else if (ast.getSingle(node, child_field[0])) |child| {
+            try collectMarkupReads(a, child, scope, found);
+        }
+    }
+}
+
+/// One markup expression's reads: the lists and objects into `reads`, and whether it reads
+/// anything live. Markup inside it is an expression set of its own; so is a list it maps over,
+/// which the server draws row by row.
+fn collectExpressionReads(
+    a: Allocator,
+    node: *Node,
+    scope: *const MarkupScope,
+    reads: *std.ArrayList(*Node),
+    live: *bool,
+    found: *std.ArrayList(BrowserPropRead),
+) Allocator.Error!void {
+    if (node.isJsx()) return collectMarkupReads(a, node, scope, found);
+    if (scope.carriedProp(node) != null) return reads.append(a, node);
+    switch (node.type) {
+        .Identifier => {
+            if (scope.live(node.name)) live.* = true;
+            return;
+        },
+        .Property => {
+            if (node.computed) if (node.key) |key| try collectExpressionReads(a, key, scope, reads, live, found);
+            if (node.value_node) |value| try collectExpressionReads(a, value, scope, reads, live, found);
+            return;
+        },
+        .MemberExpression => {
+            if (node.object) |object| try collectExpressionReads(a, object, scope, reads, live, found);
+            if (node.computed) if (node.property) |property| try collectExpressionReads(a, property, scope, reads, live, found);
+            return;
+        },
+        .CallExpression => if (node.callee) |callee| {
+            const maps = callee.type == .MemberExpression and !callee.computed and
+                callee.property != null and callee.property.?.type == .Identifier and eql(callee.property.?.name, "map");
+            if (maps and callee.object != null and scope.carriedProp(callee.object.?) != null) {
+                for (node.arguments) |argument| try collectExpressionReads(a, argument, scope, reads, live, found);
+                return;
+            }
+        },
+        else => {},
+    }
+    for (ast.childFields(node.type)) |child_field| {
+        if (child_field[1]) {
+            for (ast.getList(node, child_field[0])) |child| {
+                if (child) |next| try collectExpressionReads(a, next, scope, reads, live, found);
+            }
+        } else if (ast.getSingle(node, child_field[0])) |child| {
+            try collectExpressionReads(a, child, scope, reads, live, found);
+        }
+    }
 }
 
 fn collectPropReads(
@@ -526,7 +680,14 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
     };
 
     // Props the browser code reads past the seeded state come in `data-p` as `"$<prop>"`.
-    const browser_props = try browserPropReads(a, &reactive, &parsed.component.prop_bindings);
+    // The markup's reads ride beside a component's own state or a module-level store's, as
+    // `createPjsxModule` seeds them.
+    const carries = if (parsed.component.reactive) |own| !own.foreign else parsed.family != null;
+    const markup: ?Markup = if (carries) .{
+        .root = parsed.component.root,
+        .schema = parsed.schema,
+    } else null;
+    const browser_props = try browserPropReads(a, &reactive, &parsed.component.prop_bindings, markup);
     var prop_fallbacks: StringList = .empty;
     for (
         parsed.component.prop_bindings.keys(),

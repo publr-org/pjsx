@@ -1310,6 +1310,9 @@ const Generator = struct {
     /// the `data-p-store` attribute and the `data-p` seed.
     root_store: ?[]const u8,
     root_seeds: []const Module.Seed,
+    /// The seed the module's own store root carries: a list or object prop in it (`"$entries"`)
+    /// reaches the store's expressions from there, never as a binding's argument.
+    carried_seeds: []const Module.Seed = &.{},
     /// True while the module's root node renders: the root element (or each
     /// arm of a conditional root) receives the show/text transport plumbing.
     at_root: bool,
@@ -1478,6 +1481,7 @@ const Generator = struct {
             if (intrinsic_root or (component_root and wire.kind != .family)) {
                 gen.root_store = wire.store;
                 gen.root_seeds = wire.seed_exprs;
+                gen.carried_seeds = wire.seed_exprs;
             } else if (wire.kind == .family) {
                 return gen.fail("a family root must be an intrinsic element to carry its store", .{});
             }
@@ -3991,6 +3995,49 @@ const Generator = struct {
         return false;
     }
 
+    /// The initializer of the body binding `name` when the browser's store makes it and the
+    /// server never runs it: a read or a write through `publr/operations` (`call(…)`,
+    /// `query(…)`) or a view's `ctx` (`ctx.call(…)`).
+    fn browser_handle(gen: *Generator, name: []const u8) ?*const ExpressionIR {
+        for (gen.locals.items) |local| {
+            if (std.mem.eql(u8, local.source_name orelse local.name, name)) return null;
+        }
+        for (gen.module.bindings) |binding| {
+            if (!std.mem.eql(u8, binding.name, name)) continue;
+            if (gen.calls_operations(binding.value) or gen.calls_carried_function(binding.value)) return binding.value;
+        }
+        return null;
+    }
+
+    /// Whether `value`, a browser handle, is a write: `call(…)` from `publr/operations`, or a
+    /// view's `ctx.call(…)`.
+    fn is_write(gen: *Generator, value: *const ExpressionIR) bool {
+        const callee = value.call.callee;
+        if (callee.* == .member) return std.mem.eql(u8, callee.member.property.string, "call");
+        for (gen.module.imports) |import| {
+            if (std.mem.eql(u8, import.local, callee.reference.name)) return std.mem.eql(u8, import.imported, "call");
+        }
+        return false;
+    }
+
+    /// `save.isPending`, `save.error`, … on `const save = call(…)`: on the server the
+    /// write is as it is before anyone calls it, not pending, no error and no value.
+    fn idle_write(gen: *Generator, member: anytype) Error!?Lowered {
+        if (member.object.* != .reference or member.property != .string) return null;
+        const value = gen.browser_handle(member.object.reference.name) orelse return null;
+        if (!gen.is_write(value)) return null;
+        const property = member.property.string;
+        if (std.mem.eql(u8, property, "isPending") or std.mem.eql(u8, property, "isError")) return .{
+            .code = "false",
+            .type = .boolean,
+        };
+        if (std.mem.eql(u8, property, "error") or std.mem.eql(u8, property, "value")) return .{
+            .code = "null",
+            .type = .null,
+        };
+        return gen.fail("a write has isPending, isError, error and value, not \"{s}\"", .{property});
+    }
+
     fn is_publr_jsx_import(gen: *Generator, local: []const u8) bool {
         for (gen.module.imports) |import| {
             if (std.mem.eql(u8, import.local, local) and (std.mem.eql(u8, import.module, "publr/dom") or std.mem.eql(u8, import.module, "publr-dom") or std.mem.eql(u8, import.module, "publr") or std.mem.eql(u8, import.module, "publr-jsx"))) {
@@ -5231,6 +5278,8 @@ const Generator = struct {
 
         var pending: std.ArrayList(expression_js.Reference) = .empty;
         try pending.appendSlice(gen.arena, try expression_js.references(gen.arena, e));
+        // The reads of `e` itself, before those of the bindings it reads.
+        const direct = pending.items.len;
         var parameters: std.ArrayList([]const u8) = .empty;
         var arguments: std.ArrayList(SlotArgument) = .empty;
         var inlined: std.ArrayList(usize) = .empty;
@@ -5240,6 +5289,7 @@ const Generator = struct {
         var foreign_state: ?[]const u8 = null;
         var server_scope: std.ArrayList(SlotArgument) = .empty;
         var servable = true;
+        var carried: std.ArrayList([]const u8) = .empty;
 
         var index: usize = 0;
         while (index < pending.items.len) : (index += 1) {
@@ -5256,6 +5306,11 @@ const Generator = struct {
                     gen.props_used = true;
                     gen.prop_reads += 1;
                     try parameters.append(gen.arena, name);
+                    // A list or an object the store's seed carries: read there, written once.
+                    if (!field.bind_transport and gen.carries(name)) {
+                        try carried.append(gen.arena, name);
+                        continue;
+                    }
                     try arguments.append(gen.arena, .{
                         .name = name,
                         .value = try std.fmt.allocPrint(gen.arena, "props.{f}", .{std.zig.fmtId(name)}),
@@ -5317,6 +5372,17 @@ const Generator = struct {
                         if (std.mem.eql(u8, binding.name, name)) break at;
                     } else null;
                     if (binding_index) |at| {
+                        // A read or a write through `publr/operations` or a view's `ctx` is made
+                        // once, by the store's factory, whose expressions read it there and follow it.
+                        const made = gen.module.bindings[at].value;
+                        if (gen.calls_operations(made) or gen.calls_carried_function(made)) {
+                            // Called by a handler it reads (`add` calling `save(…)`), it is an action's.
+                            if (gen.module.wire == null or index >= direct) return null;
+                            live = true;
+                            own = true;
+                            servable = false;
+                            continue;
+                        }
                         // A binding JavaScript cannot carry (a function with statements)
                         // leaves the expression to the browser's own module code.
                         if (!expression_js.printable(gen.module.bindings[at].value)) return null;
@@ -5403,7 +5469,8 @@ const Generator = struct {
             .name = name,
             .code = code,
             .expression = e,
-            .props = try gen.props_read(arguments.items),
+            .props = try std.mem.concat(gen.arena, []const u8, &.{ try gen.props_read(arguments.items), carried.items }),
+            .carried = carried.items,
             .foreign = if (foreign_state) |local| .{
                 .local = local,
                 .store = try gen.foreign_store(gen.foreign_of_state(local).?),
@@ -5447,6 +5514,14 @@ const Generator = struct {
         gen.request_used = true;
         gen.props_used = true;
         return std.fmt.allocPrint(gen.arena, "(if (props.publr_request) |publr_request| @as(*const Request, @ptrCast(@alignCast(publr_request))).{s} else null)", .{gen.expressions_field});
+    }
+
+    /// Whether the module's store root carries the prop `name` in its seed (`"$name"`).
+    fn carries(gen: *const Generator, name: []const u8) bool {
+        for (gen.carried_seeds) |seed| {
+            if (seed.field.len == name.len + 1 and seed.field[0] == '$' and std.mem.eql(u8, seed.field[1..], name)) return true;
+        }
+        return false;
     }
 
     /// The props among a slot's arguments.
@@ -6337,6 +6412,7 @@ const Generator = struct {
                 if (is_publr_request(member)) {
                     return gen.request_root();
                 }
+                if (try gen.idle_write(member)) |idle| return idle;
                 const object = try gen.expression(member.object);
                 // `a?.b` on a value the types say is there reads it; on one that may be
                 // missing it is the engine's.

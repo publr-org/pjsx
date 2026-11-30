@@ -1543,6 +1543,119 @@ test "closed gap: a read and a write through publr/operations in a component's b
     try expectContains(code, "props.booking.state");
 }
 
+test "closed gap: a write through publr/operations read in markup draws idle" {
+    // A plugin's notes page: the button waits while `addEntry` runs and its error shows
+    // under it. The server render draws the write as it is before anyone calls it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\import { call } from "publr/operations";
+        \\export function NotesPage({ title }: { title: string }) {
+        \\  const state = Publr.reactive({ text: "" });
+        \\  const addEntry = call("notes.add");
+        \\  const add = () => {
+        \\    addEntry({ text: state.text });
+        \\  };
+        \\  return <div>
+        \\    <h1>{title}</h1>
+        \\    <button disabled={addEntry.isPending} onClick={add}>Add</button>
+        \\    {addEntry.isPending ? <span>Saving</span> : null}
+        \\    {addEntry.error ? <p class="error">{String(addEntry.error)}</p> : null}
+        \\    {addEntry.isError && <p>Refused</p>}
+        \\  </div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "NotesPage", source);
+    // Drawn idle: not disabled, no "Saving", no error.
+    try expectContains(code, "if (false) try w.writeAll(\" disabled\");");
+    try expectContains(code, "data-p-bind=\\\"disabled:$e_NotesPage_");
+    try expectContains(code, "<template data-p-template=\\\"NotesPage-0\\\" data-p-if=\\\"$e_NotesPage_");
+    try expectContains(code, "<template data-p-template=\\\"NotesPage-1\\\" data-p-if=\\\"$e_NotesPage_");
+    // The browser reads the store's one write, made by its factory, and follows it.
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "NotesPage.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    _ = try program.listing(a, "NotesPage");
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "() => addEntry.isPending,");
+    try expectContains(stores, "() => addEntry.error,");
+    try expectContains(stores, "() => String(addEntry.error),");
+    try expectContains(stores, "() => addEntry.isError,");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stores, "call(\"notes.add\")"));
+}
+
+test "closed gap: a write's error read in markup is drawn absent and shown by the browser" {
+    // The same page with `call` imported under another name, reading only the error.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\import { call as write } from "publr/operations";
+        \\export function NotesError({ title }: { title: string }) {
+        \\  const state = Publr.reactive({ text: "" });
+        \\  const addEntry = write("notes.add");
+        \\  const add = () => {
+        \\    addEntry({ text: state.text });
+        \\  };
+        \\  return <div title={addEntry.error ? "Refused" : title}>
+        \\    <button onClick={add}>Add</button>
+        \\    {addEntry.error ? <p>Could not add</p> : null}
+        \\  </div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "NotesError", source);
+    try expectContains(code, "data-p-if=\\\"$e_NotesError_");
+    try expectContains(code, "props.title");
+    try expectContains(code, "(if (false) \"Refused\" else props.title)");
+    try expectContains(code, "\"title:\", publr_wire");
+}
+
+test "closed gap: a view's ctx.call read in markup draws idle too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowersWithoutEngine(a, "CtxNotes",
+        \\import { Publr } from "publr-jsx";
+        \\export function CtxNotes({ ctx }: { ctx: { call: (name: string) => (input: unknown) => Promise<any> } }) {
+        \\  const state = Publr.reactive({ text: "" });
+        \\  const note = ctx.call("sampler.note");
+        \\  const add = () => {
+        \\    note({ note: state.text });
+        \\  };
+        \\  return <div><button disabled={note.isPending} onClick={add}>Add</button></div>;
+        \\}
+    );
+    try expectContains(code, "if (false) try w.writeAll(\" disabled\");");
+    try expectContains(code, "data-p-bind=\\\"disabled:$e_CtxNotes_");
+}
+
+test "closed gap: a handler calling a write is handed to a component as an action" {
+    // The sampler's note count: `add` calls `ctx.call(…)`'s write, `<Button onClick={add}>`.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compileWithoutEngine(a, &.{
+        .{ "Button.ptsx", button_source },
+        .{
+            "Count.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { call } from "publr/operations";
+            \\import { Button } from "./Button.ptsx";
+            \\export function Count({ ctx }: { ctx: { call: (name: string) => (input: unknown) => Promise<any> } }) {
+            \\  const state = Publr.reactive({ total: 0 });
+            \\  const note = ctx.call("sampler.note");
+            \\  const save = call("sampler.save");
+            \\  const add = () => note({ note: "from the panel" });
+            \\  const keep = () => save({ total: state.total });
+            \\  return <div><Button onClick={add}>Add</Button><Button onClick={keep}>Keep</Button></div>;
+            \\}
+        },
+    }, "Count");
+    try expectContains(code, "Button.render(");
+}
+
 test "closed gap: an empty list in a conditional takes the other arm's rows" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1622,4 +1735,69 @@ test "closed gap: a component taking its props whole hands the ones its handlers
     const stores = try program.storesFile(a);
     try expectContains(stores, "Publr.createLocalStore(\"whole\", ({ props }) => {");
     try std.testing.expect(std.mem.indexOf(u8, stores, "const props = undefined;") == null);
+}
+
+test "closed gap: a list prop read by many live bindings rides once in the store's seed" {
+    // Cloud's merge approve page: the change at `state.at` read in two dozen places, each
+    // binding once writing the whole list.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\export function Review({ entries, title }: { entries: Array<{ id: string; href: string }>; title: string }) {
+        \\  const state = Publr.reactive({ at: 0 });
+        \\  const next = () => {
+        \\    state.at = state.at + 1;
+        \\  };
+        \\  return <div>
+        \\    <h1>{title}</h1>
+        \\    <a href={entries[state.at]?.href ?? ""}>{entries[state.at]?.id ?? ""}</a>
+        \\    <button disabled={state.at + 1 >= entries.length} onClick={next}>Next</button>
+        \\    <ul>{entries.map((entry) => <li>{entry.id}</li>)}</ul>
+        \\  </div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "Review", source);
+    // Written once, beside the state; no binding hands it again.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, code, "rt.write_seed_value(w, arena, props.entries)"));
+    try std.testing.expect(std.mem.indexOf(u8, code, "props.entries)") == std.mem.indexOf(u8, code, "rt.write_seed_value(w, arena, props.entries)").? + "rt.write_seed_value(w, arena, ".len);
+    try expectContains(code, "data-p-bind=\\\"href:$e_Review_");
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Review.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    _ = try program.listing(a, "Review");
+    const stores = try program.storesFile(a);
+    // The store reads it from its props, and its expressions from there.
+    try expectContains(stores, "Publr.createLocalStore(\"review\", ({ props }) => {");
+    try expectContains(stores, "const entries = props?.[\"entries\"]");
+    try expectContains(stores, "((run) => (scope) => run(new Proxy(scope, { get: (target, key) => key === \"entries\" ? props?.[key] : target[key] })))(({ entries }) => (entries[state.at]?.href ?? \"\")),");
+}
+
+test "closed gap: a list prop read by a module-level store's bindings rides once in its seed" {
+    // The merge approve page itself: its state at module level, the store its root's.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\export const state = Publr.reactive({ at: 0 });
+        \\export const next = () => {
+        \\  state.at = state.at + 1;
+        \\};
+        \\export function Approve({ entries }: { entries: Array<{ id: string; href: string }> }) {
+        \\  return <div>
+        \\    <a href={entries[state.at]?.href ?? ""}>{entries[state.at]?.id ?? ""}</a>
+        \\    <button disabled={state.at + 1 >= entries.length} onClick={next}>Next</button>
+        \\  </div>;
+        \\}
+    ;
+    const code = try lowersWithoutEngine(a, "Approve", source);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, code, "props.entries)"));
+    try expectContains(code, "&quot;$entries&quot;:");
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Approve.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    _ = try program.listing(a, "Approve");
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "props }) => {");
+    try expectContains(stores, "key === \"entries\" ? props?.[key] : target[key]");
 }

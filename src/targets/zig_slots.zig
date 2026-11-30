@@ -17,6 +17,9 @@ pub const Slot = struct {
     expression: *const compiler.ExpressionIR,
     /// The props it reads, which the server hands it in its instance.
     props: []const []const u8 = &.{},
+    /// The props among them its store's seed carries (a list read by many bindings): in the
+    /// browser it reads them from the store's `props`, so no binding writes them.
+    carried: []const []const u8 = &.{},
     /// State the module imports from a family: the name it reads it under and the
     /// family's store.
     foreign: ?struct {
@@ -32,7 +35,18 @@ pub const Table = std.StringArrayHashMapUnmanaged([]const Slot);
 pub fn factoryMember(arena: std.mem.Allocator, slots: []const Slot) Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll("    expressions: {\n");
-    for (slots) |slot| try out.writer.print("      {s}: {s},\n", .{ slot.name, slot.code });
+    for (slots) |slot| {
+        if (slot.carried.len == 0) {
+            try out.writer.print("      {s}: {s},\n", .{ slot.name, slot.code });
+            continue;
+        }
+        // The scope the binding hands, the carried props read from the store's own.
+        try out.writer.print("      {s}: ((run) => (scope) => run(new Proxy(scope, {{ get: (target, key) => ", .{slot.name});
+        for (slot.carried, 0..) |name, at| {
+            try out.writer.print("{s}key === \"{s}\"", .{ if (at > 0) " || " else "", name });
+        }
+        try out.writer.print(" ? props?.[key] : target[key] }})))({s}),\n", .{slot.code});
+    }
     try out.writer.writeAll("    },\n");
     return out.written();
 }

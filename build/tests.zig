@@ -65,6 +65,43 @@ pub fn build(b: *std.Build, library: *std.Build.Module, amalgamation: *std.Build
     });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
+    // A view lowered and rendered against the runtime: what the page it writes weighs.
+    const lowering = b.addExecutable(.{
+        .name = "rendered-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/rendered/gen.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .imports = &.{.{
+                .name = "pjsx",
+                .module = library,
+            }},
+        }),
+    });
+    const rendered_module = b.createModule(.{
+        .root_source_file = b.path("tests/rendered/size.zig"),
+        .target = library.resolved_target.?,
+        .optimize = library.optimize.?,
+    });
+    for ([_][]const u8{ "Changes", "Wide" }) |fixture| {
+        const lower = b.addRunArtifact(lowering);
+        lower.addArg(fixture);
+        const lowered = lower.addOutputFileArg(b.fmt("{s}.zig", .{fixture}));
+        rendered_module.addImport(fixture, b.createModule(.{
+            .root_source_file = lowered,
+            .target = library.resolved_target.?,
+            .optimize = library.optimize.?,
+            .imports = &.{.{
+                .name = "runtime",
+                .module = runtime_module,
+            }},
+        }));
+    }
+    const rendered_tests = b.addTest(.{
+        .root_module = rendered_module,
+    });
+    test_step.dependOn(&b.addRunArtifact(rendered_tests).step);
+
     // Publr's tidy, holding this repo to the workspace's options rule (STYLE.md) alone so far.
     const tidy = b.addExecutable(.{
         .name = "tidy",

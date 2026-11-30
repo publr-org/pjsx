@@ -1,0 +1,23 @@
+import { Publr } from "publr-jsx";
+
+// A review page over a list of changes: one change at a time, read in many places.
+export function Changes({ entries }: { entries: Array<{ id: string; title: string; tab: string; href: string }> }) {
+  const state = Publr.reactive({ at: 0, tab: "pages" });
+  const next = () => {
+    state.at = state.at + 1;
+  };
+  return (
+    <div>
+      <h1>{entries[state.at]?.title ?? ""}</h1>
+      <a href={entries[state.at]?.href ?? ""} title={entries[state.at]?.title ?? ""}>{entries[state.at]?.id ?? ""}</a>
+      <p data-tab={entries[state.at]?.tab ?? ""}>{entries.filter((entry) => entry.tab === state.tab).length}</p>
+      <span hidden={entries.length === state.at + 1}>{entries.length - state.at}</span>
+      <button disabled={state.at + 1 >= entries.length} onClick={next}>Next</button>
+      <ul>
+        {entries.map((entry) => (
+          <li class={entry.tab === state.tab ? "on" : "off"}>{entry.title}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
