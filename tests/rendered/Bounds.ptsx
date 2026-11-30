@@ -1,0 +1,24 @@
+import { Publr } from "publr-jsx";
+
+// Each change beside the one before it, and the list's first and last few read past either end.
+export function Bounds({ entries }: { entries: Array<{ id: string; title: string; tab: string; href: string }> }) {
+  const state = Publr.reactive({ at: 0 });
+  const next = () => {
+    state.at = state.at + 1;
+  };
+  return (
+    <div>
+      <p class="first">{entries[0]?.id ?? "none"}</p>
+      <p class="before">{entries[-1]?.id ?? "none"}</p>
+      <p class="second">{entries?.[1]?.id ?? "none"}</p>
+      <p class="half">{entries[0.5]?.id ?? "none"}</p>
+      <p class="shown">{entries[state.at]?.title ?? "none"}</p>
+      <ul>
+        {entries.map((entry, index) => (
+          <li>{entry.id} after {entries[index - 1]?.id ?? "none"}</li>
+        ))}
+      </ul>
+      <button onClick={next}>Next</button>
+    </div>
+  );
+}

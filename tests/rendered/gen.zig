@@ -5,6 +5,7 @@ const pjsx = @import("pjsx");
 const fixtures = .{
     .{ "Changes", @embedFile("Changes.ptsx") },
     .{ "Wide", @embedFile("Wide.ptsx") },
+    .{ "Bounds", @embedFile("Bounds.ptsx") },
 };
 
 pub fn main(init: std.process.Init) !void {

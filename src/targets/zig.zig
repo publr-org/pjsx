@@ -6413,7 +6413,12 @@ const Generator = struct {
                     return gen.request_root();
                 }
                 if (try gen.idle_write(member)) |idle| return idle;
-                const object = try gen.expression(member.object);
+                // `entries[at]?.title`: the item read as JavaScript reads it, null past either
+                // end, so the chain ends there.
+                const object = if (member.optional)
+                    try gen.bounded_item(member.object) orelse try gen.expression(member.object)
+                else
+                    try gen.expression(member.object);
                 // `a?.b` on a value the types say is there reads it; on one that may be
                 // missing it is the engine's.
                 if (member.optional and object.type == .opt_item and member.property == .string) {
@@ -6441,6 +6446,8 @@ const Generator = struct {
                 }
 
                 if (member.property != .string) {
+                    // `items?.[i]`: the item, or null past either end.
+                    if (member.optional) if (try gen.bounded_item(e)) |item| return item;
                     // `items[i]`: indexing a struct-array by an integer.
                     if (object.type == .array) {
                         const index = try gen.member_index(member.property);
@@ -6737,6 +6744,25 @@ const Generator = struct {
     }
 
     /// A computed member property as a lowered index expression.
+    /// `items[i]` read where JavaScript's `undefined` past either end is wanted (`items?.[i]`,
+    /// `items[i]?.x`): the item, or null when `i` is out of range, negative or not whole;
+    /// null when `e` indexes no list of objects.
+    fn bounded_item(gen: *Generator, e: *const ExpressionIR) Error!?Lowered {
+        if (e.* != .member or e.member.property == .string) return null;
+        const list = try gen.expression(e.member.object);
+        if (list.type != .array) return null;
+        const index = try gen.member_index(e.member.property);
+        if (index.type != .number) {
+            return gen.fail("an array index must be a number, got a {s}", .{@tagName(index.type)});
+        }
+        return .{
+            .code = try std.fmt.allocPrint(gen.arena, "rt.item_at({s}, {s})", .{ list.code, index.code }),
+            .type = .{
+                .opt_item = list.type.array,
+            },
+        };
+    }
+
     fn member_index(gen: *Generator, property: compiler.MemberProperty) Error!Lowered {
         return switch (property) {
             .string => unreachable, // callers dispatch on != .string

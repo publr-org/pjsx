@@ -1801,3 +1801,43 @@ test "closed gap: a list prop read by a module-level store's bindings rides once
     try expectContains(stores, "props }) => {");
     try expectContains(stores, "key === \"entries\" ? props?.[key] : target[key]");
 }
+
+test "closed gap: an item read with ?. past either end of its list is absent" {
+    // Cloud's merge approve page hands the change at `state.at` to its components: an empty
+    // list, or the change before the first, reads as JavaScript reads it, never past the slice.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sources: []const [2][]const u8 = &.{
+        .{
+            "Link.ptsx",
+            \\export function Link({ href, children }: { href: string; children?: JSX.Element }) {
+            \\  return <a href={href}>{children}</a>;
+            \\}
+        },
+        .{
+            "Pager.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Link } from "./Link.ptsx";
+            \\export const state = Publr.reactive({ at: 0 });
+            \\export const next = () => {
+            \\  state.at = state.at + 1;
+            \\};
+            \\export function Pager({ entries }: { entries: Array<{ id: string; href: string }> }) {
+            \\  return <div>
+            \\    <Link href={entries[-1]?.href ?? ""}>Before</Link>
+            \\    <Link href={entries?.[0]?.href ?? ""}>First</Link>
+            \\    <Link href={entries[state.at]?.href ?? ""}>This</Link>
+            \\    <button onClick={next}>Next</button>
+            \\  </div>;
+            \\}
+        },
+    };
+    // Drawn by the server where it reads no state: bounds-checked, a constant before the
+    // start included (it compiled to a negative `usize` once).
+    for ([_][]const u8{ try compileWithoutEngine(a, sources, "Pager"), try compile(a, sources, "Pager") }) |code| {
+        try expectContains(code, "rt.item_at(props.entries, (-@as(f64, 1)))");
+        try expectContains(code, "rt.item_at(props.entries, @as(f64, 0))");
+        try std.testing.expect(std.mem.indexOf(u8, code, "props.entries[") == null);
+    }
+}

@@ -1,8 +1,10 @@
-//! A rendered page against its data: a list read by many bindings is written once, so the
-//! page grows with the list, not with the list times the bindings that read it.
+//! Rendered pages against their data. A list read by many bindings is written once, so the
+//! page grows with the list, not with the list times the bindings that read it; an item read
+//! past either end of its list is absent, as JavaScript reads it.
 const std = @import("std");
 const Changes = @import("Changes");
 const Wide = @import("Wide");
+const Bounds = @import("Bounds");
 
 fn Entry(comptime View: type) type {
     return std.meta.Elem(@FieldType(View.Props, "entries"));
@@ -48,4 +50,34 @@ test "a list read by many bindings is written once" {
     try std.testing.expect(changes < data * 5);
     // Twelve more bindings reading the list add nothing that grows with it.
     try std.testing.expect(wide < changes + data / 10);
+}
+
+fn rendered(arena: std.mem.Allocator, comptime View: type, count: u32) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try View.render(&out.writer, arena, .{
+        .entries = try entries(arena, View, count),
+    });
+    return out.written();
+}
+
+fn expectContains(page: []const u8, expected: []const u8) !void {
+    if (std.mem.indexOf(u8, page, expected) == null) {
+        std.debug.print("\nexpected to find:\n{s}\nin:\n{s}\n", .{ expected, page });
+        return error.TestExpectedContains;
+    }
+}
+
+test "an item read before the start, past the end or at no whole index is absent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = try rendered(arena, Bounds, 0);
+    try expectContains(none, "<p class=\"first\">none</p><p class=\"before\">none</p><p class=\"second\">none</p><p class=\"half\">none</p>");
+    try expectContains(none, "<ul></ul>");
+    const one = try rendered(arena, Bounds, 1);
+    try expectContains(one, "<p class=\"first\">change-0</p><p class=\"before\">none</p><p class=\"second\">none</p>");
+    try expectContains(one, "change-0 after none");
+    const two = try rendered(arena, Bounds, 2);
+    try expectContains(two, "<p class=\"second\">change-1</p><p class=\"half\">none</p>");
+    try expectContains(two, "change-1 after change-0");
 }

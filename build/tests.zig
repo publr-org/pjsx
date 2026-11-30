@@ -65,7 +65,7 @@ pub fn build(b: *std.Build, library: *std.Build.Module, amalgamation: *std.Build
     });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
-    // A view lowered and rendered against the runtime: what the page it writes weighs.
+    // Views lowered and rendered against the runtime: what the pages they write hold and weigh.
     const lowering = b.addExecutable(.{
         .name = "rendered-gen",
         .root_module = b.createModule(.{
@@ -83,7 +83,7 @@ pub fn build(b: *std.Build, library: *std.Build.Module, amalgamation: *std.Build
         .target = library.resolved_target.?,
         .optimize = library.optimize.?,
     });
-    for ([_][]const u8{ "Changes", "Wide" }) |fixture| {
+    for ([_][]const u8{ "Changes", "Wide", "Bounds" }) |fixture| {
         const lower = b.addRunArtifact(lowering);
         lower.addArg(fixture);
         const lowered = lower.addOutputFileArg(b.fmt("{s}.zig", .{fixture}));

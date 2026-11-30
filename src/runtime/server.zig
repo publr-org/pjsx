@@ -565,6 +565,13 @@ pub fn style_text(arena: std.mem.Allocator, pairs: []const struct {
     return if (out.written().len > 0) out.written() else null;
 }
 
+/// `list[at]` as JavaScript reads it: the item, or null when `at` is past either end or
+/// not a whole number.
+pub fn item_at(list: anytype, at: f64) ?std.meta.Elem(@TypeOf(list)) {
+    if (!(at >= 0) or at != @floor(at) or at >= @as(f64, @floatFromInt(list.len))) return null;
+    return list[@intFromFloat(at)];
+}
+
 /// Joins the present, non-empty values with `sep`; null when none is.
 pub fn join_optionals(arena: std.mem.Allocator, values: []const ?[]const u8, sep: []const u8) ?[]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
