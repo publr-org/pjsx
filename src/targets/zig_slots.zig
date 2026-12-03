@@ -217,17 +217,23 @@ pub const server_publr =
     \\  }
     \\  return out;
     \\};
-    \\const publrLookup = (context, id, count) => {
+    \\// Each domain's words (a plugin's, core's `publr`) apart: a message is its domain's, then
+    \\// core's; a call no compiler stamped is core's.
+    \\const publrLookup = (domain, context, id, count) => {
     \\  const found = globalThis.__publr_messages;
-    \\  const forms = found?.messages[context === "" ? id : context + "\u0004" + id];
+    \\  const key = context === "" ? id : context + "\u0004" + id;
+    \\  const forms = found?.domains[domain || "publr"]?.[key] ?? found?.domains.publr?.[key];
     \\  if (!forms) return null;
     \\  const whole = count !== undefined && Number.isInteger(count) && count >= 0;
     \\  return forms[count === undefined ? 0 : whole ? publrForm(found.rule, count) : forms.length - 1] ?? null;
     \\};
     \\const Publr = {
-    \\  t: (id, values) => publrFill(publrLookup("", id) ?? id, values),
-    \\  tx: (context, id, values) => publrFill(publrLookup(context, id) ?? id, values),
-    \\  tn: (one, other, count, values) => publrFill(publrLookup("", one, count) ?? (count === 1 ? one : other), values, count),
+    \\  t: (id, values) => publrFill(publrLookup("", "", id) ?? id, values),
+    \\  tx: (context, id, values) => publrFill(publrLookup("", context, id) ?? id, values),
+    \\  tn: (one, other, count, values) => publrFill(publrLookup("", "", one, count) ?? (count === 1 ? one : other), values, count),
+    \\  dt: (domain, id, values) => publrFill(publrLookup(domain, "", id) ?? id, values),
+    \\  dtx: (domain, context, id, values) => publrFill(publrLookup(domain, context, id) ?? id, values),
+    \\  dtn: (domain, one, other, count, values) => publrFill(publrLookup(domain, "", one, count) ?? (count === 1 ? one : other), values, count),
     \\  url: (path) => (needsBase(publrBase(), path) ? publrBase() + path : path),
     \\  path: (address) => {
     \\    const base = publrBase();

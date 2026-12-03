@@ -6822,10 +6822,24 @@ const Generator = struct {
     /// "{count} records", count)`, each with an optional `{ name: value }` last: the message
     /// through the catalogue the request carries (`publr_translations`), else as written.
     /// The messages are literal strings, so they can be collected for translators.
-    fn translation(gen: *Generator, arguments: []const *const ExpressionIR, kind: Translation) Error!Lowered {
+    /// `Publr.dt("orders", "Save")`, `Publr.dtx`, `Publr.dtn`: the same, in the words of the domain
+    /// named first (a plugin, core's `publr`); the compiler stamps it on a module given one.
+    fn translation(gen: *Generator, given_arguments: []const *const ExpressionIR, given_kind: Translation) Error!Lowered {
+        const stamped = given_kind == .dt or given_kind == .dtx or given_kind == .dtn;
+        const kind: Translation = switch (given_kind) {
+            .dt => .t,
+            .dtx => .tx,
+            .dtn => .tn,
+            else => given_kind,
+        };
+        if (stamped and given_arguments.len == 0) return gen.fail("Publr.{s} takes the domain first", .{@tagName(given_kind)});
+        const domain = if (stamped) string_of_literal(given_arguments[0]) orelse
+            return gen.fail("Publr.{s} takes a literal domain", .{@tagName(given_kind)}) else "";
+        const arguments = if (stamped) given_arguments[1..] else given_arguments;
         const texts: usize = switch (kind) {
             .t => 1,
             .tx, .tn => 2,
+            else => unreachable,
         };
         const fixed = texts + @as(usize, if (kind == .tn) 1 else 0);
         if (arguments.len < fixed or arguments.len > fixed + 1) {
@@ -6869,9 +6883,10 @@ const Generator = struct {
         return .{
             .code = try std.fmt.allocPrint(
                 gen.arena,
-                "(try rt.translate(arena, {s}, .{{ .context = {s}, .id = {s}, .plural = {s}, .count = {s}, .values = &[_]rt.Placeholder{{{s} }} }}))",
+                "(try rt.translate(arena, {s}, .{{ .domain = {s}, .context = {s}, .id = {s}, .plural = {s}, .count = {s}, .values = &[_]rt.Placeholder{{{s} }} }}))",
                 .{
                     catalogue,
+                    try zig_string(gen.arena, domain),
                     try zig_string(gen.arena, context),
                     try zig_string(gen.arena, id),
                     try zig_string(gen.arena, plural),
@@ -7678,8 +7693,9 @@ fn is_read(e: *const ExpressionIR) bool {
     };
 }
 
-/// `Publr.t`, `Publr.tn`, `Publr.tx`: a message in the reader's language.
-const Translation = enum { t, tn, tx };
+/// `Publr.t`, `Publr.tn`, `Publr.tx`: a message in the reader's language; `dt`, `dtn`, `dtx`
+/// the same in a named domain's words.
+const Translation = enum { t, tn, tx, dt, dtn, dtx };
 
 fn translation_of(callee: *const ExpressionIR) ?Translation {
     if (callee.* != .member) return null;

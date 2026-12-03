@@ -42,6 +42,7 @@ const targets_dom_module = @import("targets/dom_target.zig");
 const targets_zig_module = @import("targets/zig.zig");
 const targets_plugins_module = @import("targets/plugins.zig");
 const targets_render_js_module = @import("targets/render_js.zig");
+const domain_stamp_module = @import("domain_stamp.zig");
 
 /// `error.Pjsx` (a compile diagnostic, see `lastError`) or `error.OutOfMemory`.
 pub const Error = err_module.Error;
@@ -200,7 +201,7 @@ test {
         transform_module,         strip_types_module,  dom_module,             compiler_module,
         minify_module,            targets_dom_module,  targets_plugins_module, targets_zig_module,
         store_module,             portable,            semantics,              @import("early_returns.zig"),
-        targets_render_js_module,
+        targets_render_js_module, domain_stamp_module,
     }) |module| std.testing.refAllDecls(module);
 }
 

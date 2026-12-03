@@ -549,7 +549,7 @@ const rt = {
 
   translate: (_arena, translator, message) => {
     const count = message.count ?? undefined;
-    const found = translator ? publrLookup(message.context ?? "", message.id, count) : null;
+    const found = translator ? publrLookup(message.domain ?? "", message.context ?? "", message.id, count) : null;
     const source = (message.plural ?? "").length > 0 && count !== undefined && count !== 1 ? message.plural : message.id;
     const values = {};
     for (const placeholder of message.values ?? []) values[placeholder.name] = placeholder.value;

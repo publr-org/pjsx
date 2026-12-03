@@ -965,8 +965,9 @@ fn capabilitiesOf(allocator: Allocator, root: *const NodeIR, parsed: *const anal
 
 pub const ModuleOptions = analyze.Options;
 
-pub fn createPjsxModule(allocator: Allocator, original_source: []const u8, filename: []const u8, options: ModuleOptions) Error!*ModuleIR {
+pub fn createPjsxModule(allocator: Allocator, given_source: []const u8, filename: []const u8, options: ModuleOptions) Error!*ModuleIR {
     const resolver = options.resolver;
+    const original_source = if (options.domain.len > 0) try @import("domain_stamp.zig").stamp(allocator, given_source, options.domain) else given_source;
     const source = if (resolver) |r| try @import("inline_html.zig").expand(allocator, original_source, filename, r) else original_source;
     const parsed_value = try analyze.parsePjsx(allocator, source, filename, options);
     const parsed = try allocator.create(analyze.ParsedModule);

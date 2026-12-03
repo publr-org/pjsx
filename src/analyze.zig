@@ -1361,6 +1361,9 @@ fn importedFamilyBindings(allocator: Allocator, program: *Node) Error!?ImportedF
 pub const Options = struct {
     /// Resolves imported components' prop types; without it imports stay unchecked.
     resolver: ?@import("types.zig").Resolver = null,
+    /// Whose words the module's messages are (a plugin's name, `publr` for core's): every
+    /// `Publr.t` call is stamped with it (`domain_stamp.zig`). Empty leaves them unstamped.
+    domain: []const u8 = "",
 };
 
 pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8, options: Options) Error!ParsedModule {
