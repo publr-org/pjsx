@@ -15,6 +15,32 @@ const Ast = std.zig.Ast;
 const err = @import("../err.zig");
 const zig_target = @import("zig.zig");
 
+/// Zig's primitive types as their JavaScript descriptions, for defaults and conversions.
+const primitive_types = [_][2][]const u8{
+    .{ "bool", "T.boolean" },
+    .{ "f64", "T.number" },
+    .{ "f32", "T.number" },
+    .{ "i64", "T.number" },
+    .{ "i32", "T.number" },
+    .{ "u64", "T.number" },
+    .{ "u32", "T.number" },
+    .{ "u8", "T.number" },
+    .{ "usize", "T.number" },
+    .{ "isize", "T.number" },
+    .{ "comptime_int", "T.number" },
+    .{ "anyopaque", "T.any" },
+    .{ "void", "T.any" },
+    .{ "type", "T.any" },
+    .{ "anyerror", "T.any" },
+};
+
+fn primitive_type(name: []const u8) ?[]const u8 {
+    for (primitive_types) |pair| {
+        if (std.mem.eql(u8, pair[0], name)) return pair[1];
+    }
+    return null;
+}
+
 pub const Error = err.Error;
 
 const Node = Ast.Node.Index;
@@ -367,26 +393,7 @@ const Translator = struct {
         switch (t.tag(node)) {
             .identifier => {
                 const name = try t.identifier_text(t.tree.nodeMainToken(node));
-                const primitive = [_][2][]const u8{
-                    .{ "bool", "T.boolean" },
-                    .{ "f64", "T.number" },
-                    .{ "f32", "T.number" },
-                    .{ "i64", "T.number" },
-                    .{ "i32", "T.number" },
-                    .{ "u64", "T.number" },
-                    .{ "u32", "T.number" },
-                    .{ "u8", "T.number" },
-                    .{ "usize", "T.number" },
-                    .{ "isize", "T.number" },
-                    .{ "comptime_int", "T.number" },
-                    .{ "anyopaque", "T.any" },
-                    .{ "void", "T.any" },
-                    .{ "type", "T.any" },
-                    .{ "anyerror", "T.any" },
-                };
-                for (primitive) |pair| {
-                    if (std.mem.eql(u8, pair[0], name)) return t.write(pair[1]);
-                }
+                if (primitive_type(name)) |code| return t.write(code);
                 if (t.binding_of(name)) |code| return t.write(code);
                 return t.write(try t.local_name(name));
             },
@@ -747,6 +754,8 @@ const Translator = struct {
                     return t.write(name);
                 }
                 if (std.mem.eql(u8, name, "undefined")) return t.write("undefined");
+                // A type passed as a value (`rt.value_into(bool, …)`) is its description.
+                if (primitive_type(name)) |code| return t.write(code);
                 if (t.binding_of(name)) |code| return t.write(code);
                 return t.write(try t.local_name(name));
             },
@@ -1160,6 +1169,29 @@ test "a module's render reads as JavaScript" {
     try std.testing.expect(std.mem.indexOf(u8, script, "M[\"Icon\"].render(w, arena, { \"name\": \"x\", })") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "(props.size === \"sm\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "return { Size, Props, root_component, render, };") != null);
+}
+
+test "a type passed as a value reads as its description" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const code =
+        \\const std = @import("std");
+        \\const rt = @import("runtime");
+        \\const Tab = @import("Tab.zig");
+        \\pub const Props = struct {
+        \\    on: rt.Value = .null,
+        \\};
+        \\pub const root_component: []const u8 = "";
+        \\pub fn render(w: *std.Io.Writer, arena: std.mem.Allocator, props: Props) !void {
+        \\    try Tab.render(w, arena, .{ .active = (try rt.value_into(bool, arena, props.on)), });
+        \\}
+    ;
+    const script = try module_script(arena, "Tabs", code);
+
+    try std.testing.expect(std.mem.indexOf(u8, script, "rt.value_into(T.boolean, arena") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "value_into(bool") == null);
 }
 
 test "a construct the lowering never writes fails by name" {
