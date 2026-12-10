@@ -194,11 +194,26 @@ class Json {
 
 // A value an expression answered, tagged as the server reads it back (`values.zig`).
 class Value {
-  constructor(tag, value) {
+  constructor(tag, value, parsed) {
     this.tag = tag;
-    this.value = value;
+    this.text = value;
+    // An array or object's value as parsed, kept beside its JSON: rows and members are read
+    // from it, never parsed again for every field; its JSON is written only when asked.
+    this.parsed = parsed;
+  }
+  get value() {
+    if (this.text === undefined && this.parsed !== undefined) this.text = JSON.stringify(this.parsed);
+    return this.text;
   }
 }
+
+const isList = (value) =>
+  value.parsed !== undefined ? Array.isArray(value.parsed) : value.text[0] === "[";
+
+const parsedOf = (value) => {
+  if (value.parsed === undefined) value.parsed = JSON.parse(value.text);
+  return value.parsed;
+};
 const undefinedValue = new Value("undefined", undefined);
 const nullValue = new Value("null", null);
 
@@ -249,6 +264,9 @@ const rtObject = (fields) => {
 // -- the expressions --
 
 const tables = new Map();
+let lastModule;
+let lastState;
+let lastTable;
 
 const parseAnswer = (answer) => {
   const text = answer.trim();
@@ -274,7 +292,7 @@ const fromParsed = (value) => {
   if (typeof value === "boolean") return new Value("boolean", value);
   if (typeof value === "number") return new Value("number", value);
   if (typeof value === "string") return new Value("string", value);
-  return new Value("json", JSON.stringify(value));
+  return new Value("json", undefined, value);
 };
 
 const truthy = (value) => {
@@ -786,11 +804,22 @@ const rt = {
 
   evaluate: (expressions, _arena, module, slot, state, fields) => {
     if (!expressions) throw new Error("NoExpressions");
-    const key = module + "\u0000" + state;
-    let table = tables.get(key);
-    if (table === undefined) {
-      table = globalThis.__publr_table(module, state);
-      tables.set(key, table);
+    // One render instance hands the same state to every slot: the last table answers it
+    // without a key built from the whole state.
+    let table;
+    if (module === lastModule && state === lastState) {
+      table = lastTable;
+    } else {
+      let byState = tables.get(module);
+      if (byState === undefined) tables.set(module, (byState = new Map()));
+      table = byState.get(state);
+      if (table === undefined) {
+        table = globalThis.__publr_table(module, state);
+        byState.set(state, table);
+      }
+      lastModule = module;
+      lastState = state;
+      lastTable = table;
     }
     return parseAnswer(globalThis.__publr_call(table, slot, rtObject(fields)));
   },
@@ -833,12 +862,12 @@ const rt = {
     return new Value("json", writeJson(value));
   },
   value_rows: (_arena, value) => {
-    if (value.tag !== "json" || value.value[0] !== "[") return [];
-    return JSON.parse(value.value).map(fromParsed);
+    if (value.tag !== "json" || !isList(value)) return [];
+    return parsedOf(value).map(fromParsed);
   },
   value_member: (_arena, value, name) => {
-    if (value.tag !== "json" || value.value[0] !== "{") return undefinedValue;
-    const parsed = JSON.parse(value.value);
+    if (value.tag !== "json" || isList(value)) return undefinedValue;
+    const parsed = parsedOf(value);
     return Object.prototype.hasOwnProperty.call(parsed, name) ? fromParsed(parsed[name]) : undefinedValue;
   },
   value_json: (_arena, value) => {

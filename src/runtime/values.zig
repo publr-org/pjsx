@@ -236,21 +236,53 @@ pub fn of(arena: std.mem.Allocator, value: anytype) Error!Value {
     };
 }
 
-/// A list the engine answered, row by row: empty for anything but an array.
+/// A list the engine answered, row by row: empty for anything but an array. Each row is a
+/// slice of the list's own text (no row written again), read in one scan.
 pub fn rows(arena: std.mem.Allocator, value: Value) Error![]const Value {
     if (value != .json or value.json[0] != '[') return &.{};
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, value.json, .{});
-    const out = try arena.alloc(Value, parsed.array.items.len);
-    for (parsed.array.items, out) |item, *row| row.* = try from_json(arena, item);
-    return out;
+    var scanner = std.json.Scanner.initCompleteInput(arena, value.json);
+    defer scanner.deinit();
+    if ((try scanner.next()) != .array_begin) return &.{};
+    var out: std.ArrayList(Value) = .empty;
+    while (true) {
+        if ((try scanner.peekNextTokenType()) == .array_end) break;
+        const start = scanner.cursor;
+        try out.append(arena, try spanned(arena, &scanner, value.json, start));
+    }
+    return out.items;
 }
 
-/// `value.name`, as JavaScript reads it: `undefined` off anything but an object.
+/// `value.name`, as JavaScript reads it: `undefined` off anything but an object. Found by a
+/// scan of the object's own keys; the value read from its own text, nothing else parsed.
 pub fn member(arena: std.mem.Allocator, value: Value, name: []const u8) Error!Value {
     std.debug.assert(name.len > 0);
     if (value != .json or value.json[0] != '{') return .undefined;
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, value.json, .{});
-    return from_json(arena, parsed.object.get(name) orelse return .undefined);
+    var scanner = std.json.Scanner.initCompleteInput(arena, value.json);
+    defer scanner.deinit();
+    if ((try scanner.next()) != .object_begin) return .undefined;
+    while (true) {
+        const key = switch (try scanner.nextAlloc(arena, .alloc_if_needed)) {
+            .string, .allocated_string => |text| text,
+            .object_end => return .undefined,
+            else => return .undefined,
+        };
+        _ = try scanner.peekNextTokenType();
+        const start = scanner.cursor;
+        if (std.mem.eql(u8, key, name)) return spanned(arena, &scanner, value.json, start);
+        try scanner.skipValue();
+    }
+}
+
+/// The value starting at `start`, read as a `Value`: arrays and objects as their own text.
+fn spanned(arena: std.mem.Allocator, scanner: *std.json.Scanner, text: []const u8, start: usize) Error!Value {
+    try scanner.skipValue();
+    const raw = std.mem.trim(u8, text[start..scanner.cursor], " \t\n\r");
+    return switch (raw[0]) {
+        '[', '{' => .{
+            .json = raw,
+        },
+        else => parse(arena, raw),
+    };
 }
 
 /// The value as `JSON.stringify` writes it: a list row's key.
