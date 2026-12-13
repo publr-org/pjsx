@@ -30,13 +30,16 @@ const js_values = @import("values.zig");
 
 pub const Expressions = js_values.Expressions;
 pub const Value = js_values.Value;
-pub const Json = js_values.Json;
+pub const Raw = js_values.Raw;
+pub const Made = js_values.Made;
+pub const Escape = js_values.Escape;
+pub const no_items = js_values.no_items;
+pub const no_fields = js_values.no_fields;
+pub const null_value = js_values.null_value;
 pub const evaluate = js_values.evaluate;
 pub const value_truthy = js_values.truthy;
 pub const value_classes = js_values.classes;
 pub const value_into = js_values.into;
-pub const write_json_field = js_values.write_field;
-pub const json_object = js_values.object;
 pub const instance = js_values.instance;
 pub const Family = js_values.Family;
 pub const family_of = js_values.family_of;
@@ -59,7 +62,7 @@ pub fn write_seed_from_value(w: *std.Io.Writer, value: Value) !void {
         .boolean => |boolean| try w.writeAll(if (boolean) "true" else "false"),
         .number => |number| try write_number(w, number),
         .string => |text| try write_seed_string(w, text),
-        .json => |text| try escape(w, text),
+        .held => try js_values.write_text(w, value, escape),
     }
 }
 
@@ -239,7 +242,7 @@ test "a node tested for emptiness leaves its templates for the real render" {
 /// item types. Convert at component boundaries, including nested arrays.
 pub fn prop_array(comptime Target: type, arena: std.mem.Allocator, source: anytype) !Target {
     if (Target == @TypeOf(source)) return source;
-    // A list a compiled expression answered, read from its JSON.
+    // A list a compiled expression answered, read off the engine.
     if (@TypeOf(source) == Value) return js_values.into(Target, arena, source);
     const Item = @typeInfo(Target).pointer.child;
     const result = try arena.alloc(Item, source.len);

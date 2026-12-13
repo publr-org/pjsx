@@ -168,52 +168,39 @@ class Templates {
   }
 }
 
+// A render instance for its compiled expressions: its state and its props as plain values,
+// made when the first expression runs, once (`values.zig`, `Instance`).
 class Instance {
   constructor(state, props) {
     this.state = state;
     this.props = props;
-    this.json = null;
-    this.state_json = null;
+    this.laid = null;
+    this.state_laid = null;
   }
-  text() {
-    if (this.json !== null) return this.json;
-    this.json = '{"state":' + this.state_text() + ',"props":' + rtObject(this.props) + "}";
-    return this.json;
+  laid_for(module) {
+    if (this.laid === null) {
+      this.laid = {
+        props: layFields({}, this.props),
+        table: globalThis.__publr_table(module, this.state_for()),
+      };
+    }
+    return this.laid;
   }
-  state_text() {
-    if (this.state_json === null) this.state_json = rtObject(this.state);
-    return this.state_json;
-  }
-}
-
-class Json {
-  constructor(text) {
-    this.text = text;
+  // The state alone, as a family's parts read it: one object for the root and every part.
+  state_for() {
+    return (this.state_laid ??= layFields({}, this.state));
   }
 }
 
-// A value an expression answered, tagged as the server reads it back (`values.zig`).
+// A value an expression answered, tagged as the server reads it back (`values.zig`): an
+// array or object (`held`) is the engine's own, and is written as JSON only for the page.
 class Value {
-  constructor(tag, value, parsed) {
+  constructor(tag, value) {
     this.tag = tag;
-    this.text = value;
-    // An array or object's value as parsed, kept beside its JSON: rows and members are read
-    // from it, never parsed again for every field; its JSON is written only when asked.
-    this.parsed = parsed;
-  }
-  get value() {
-    if (this.text === undefined && this.parsed !== undefined) this.text = JSON.stringify(this.parsed);
-    return this.text;
+    this.value = value;
   }
 }
 
-const isList = (value) =>
-  value.parsed !== undefined ? Array.isArray(value.parsed) : value.text[0] === "[";
-
-const parsedOf = (value) => {
-  if (value.parsed === undefined) value.parsed = JSON.parse(value.text);
-  return value.parsed;
-};
 const undefinedValue = new Value("undefined", undefined);
 const nullValue = new Value("null", null);
 
@@ -224,7 +211,6 @@ const zigNumber = (number) => String(number);
 // A Zig value as `std.json` writes it: strings, numbers, booleans, null, arrays and structs.
 const writeJson = (value) => {
   if (value === null || value === undefined) return "null";
-  if (value instanceof Json) return value.text;
   if (value instanceof Value) {
     switch (value.tag) {
       case "undefined":
@@ -234,10 +220,8 @@ const writeJson = (value) => {
         return value.value ? "true" : "false";
       case "number":
         return zigNumber(value.value);
-      case "string":
-        return JSON.stringify(value.value);
       default:
-        return value.value;
+        return JSON.stringify(value.value);
     }
   }
   if (value instanceof rtNode) return value.is_empty(null, {}) ? "null" : "true";
@@ -250,50 +234,64 @@ const writeJson = (value) => {
   return "null";
 };
 
-// A state or scope as a JSON object: an absent optional is left out.
-const rtObject = (fields) => {
-  const parts = [];
-  for (const key of Object.keys(fields)) {
-    const value = fields[key];
-    if (value === null || value === undefined) continue;
-    parts.push(JSON.stringify(key) + ":" + writeJson(value));
-  }
-  return "{" + parts.join(",") + "}";
-};
-
 // -- the expressions --
 
-const tables = new Map();
-let lastModule;
-let lastState;
-let lastTable;
-
-const parseAnswer = (answer) => {
-  const text = answer.trim();
-  if (text.length === 0 || text === "undefined") return undefinedValue;
-  if (text === "null") return nullValue;
-  if (text === "true") return new Value("boolean", true);
-  if (text === "false") return new Value("boolean", false);
-  switch (text[0]) {
-    case '"':
-      return new Value("string", JSON.parse(text));
-    case "[":
-    case "{":
-      return new Value("json", text);
-    default: {
-      const number = Number(text);
-      return Number.isNaN(number) && text !== "NaN" ? undefinedValue : new Value("number", number);
-    }
-  }
+// A render's value as a plain one for an expression, as JSON would have it: an absent one
+// null, markup `true` when there is some, `NaN` the text `nan` (`values.zig`, `lay`).
+const lay = (value) => {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Value) return value.tag === "held" ? value.value : lay(value.value);
+  if (value instanceof rtNode) return value.is_empty(null, {}) ? null : true;
+  if (typeof value === "number") return Number.isNaN(value) ? "nan" : value;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map(lay);
+  if (typeof value !== "object") return null;
+  const laid = {};
+  for (const key of Object.keys(value)) laid[key] = lay(value[key]);
+  return laid;
 };
 
-const fromParsed = (value) => {
+// A state, props or scope laid into `object`: an absent optional is left out.
+const layFields = (object, fields) => {
+  for (const key of Object.keys(fields)) {
+    const value = fields[key];
+    if (value !== null && value !== undefined) object[key] = lay(value);
+  }
+  return object;
+};
+
+// An expression's answer, or a part of one, as JSON has it (`__publr_read`).
+const answered = (raw) => {
+  const value = globalThis.__publr_read(raw);
+  if (value === undefined) return undefinedValue;
   if (value === null) return nullValue;
   if (typeof value === "boolean") return new Value("boolean", value);
-  if (typeof value === "number") return new Value("number", value);
+  // As JSON has them: no `NaN`, no infinity, no negative zero.
+  if (typeof value === "number") return Number.isFinite(value) ? new Value("number", value + 0) : nullValue;
   if (typeof value === "string") return new Value("string", value);
-  return new Value("json", undefined, value);
+  return new Value("held", value);
 };
+
+// A list's item: what JSON leaves out of an object is null in a list.
+const answeredItem = (raw) => {
+  const value = answered(raw);
+  return value === undefinedValue ? nullValue : value;
+};
+
+// An answer as the plain value a typed prop is read from.
+const plain = (value) => {
+  if (value.tag !== "held") return value.tag === "undefined" ? undefined : value.value;
+  if (Array.isArray(value.value)) return Array.from(value.value, (item) => plain(answeredItem(item)));
+  const read = {};
+  for (const key of Object.keys(value.value)) {
+    const field = plain(answered(value.value[key]));
+    if (field !== undefined) read[key] = field;
+  }
+  return read;
+};
+
+// The value as text: an array or object as the page writes it, its JSON.
+const textOf = (value) => (value.tag === "held" ? JSON.stringify(value.value) : value.value);
 
 const truthy = (value) => {
   switch (value.tag) {
@@ -367,10 +365,10 @@ const valueInto = (type, value) => {
         case "number":
           return String(value.value);
         default:
-          return value.value;
+          return textOf(value);
       }
     default:
-      if (value.tag === "json") return T.convert(type, JSON.parse(value.value));
+      if (value.tag === "held") return T.convert(type, plain(value));
       if (type?.kind === "any") return value;
       throw new Error("UnexpectedToken");
   }
@@ -530,7 +528,6 @@ const rt = {
   Value: T.any,
   Family: T.any,
   Placeholder: T.structure(() => [["name", T.string], ["value", T.string]], {}),
-  Json: Object.assign(T.structure(() => [["text", T.string]], {}), { make: (fields) => new Json(fields.text) }),
   Templates,
   modules: null,
 
@@ -718,7 +715,7 @@ const rt = {
       case "string":
         return rt.write_seed_string(w, value.value);
       default:
-        return w.writeAll(escape(value.value));
+        return w.writeAll(escape(textOf(value)));
     }
   },
   splice_attrs: (_arena, html, attrs) => spliceAttrs(html, attrs),
@@ -802,26 +799,10 @@ const rt = {
     },
   },
 
-  evaluate: (expressions, _arena, module, slot, state, fields) => {
+  evaluate: (expressions, _arena, module, slot, instance, fields) => {
     if (!expressions) throw new Error("NoExpressions");
-    // One render instance hands the same state to every slot: the last table answers it
-    // without a key built from the whole state.
-    let table;
-    if (module === lastModule && state === lastState) {
-      table = lastTable;
-    } else {
-      let byState = tables.get(module);
-      if (byState === undefined) tables.set(module, (byState = new Map()));
-      table = byState.get(state);
-      if (table === undefined) {
-        table = globalThis.__publr_table(module, state);
-        byState.set(state, table);
-      }
-      lastModule = module;
-      lastState = state;
-      lastTable = table;
-    }
-    return parseAnswer(globalThis.__publr_call(table, slot, rtObject(fields)));
+    const { props, table } = instance.laid_for(module);
+    return answered(table[slot](layFields(Object.create(props), fields)));
   },
   value_truthy: truthy,
   value_classes: (_arena, value) => {
@@ -834,41 +815,24 @@ const rt = {
         return String(value.value);
       case "string":
         return value.value;
-      default: {
-        const words = [];
-        const add = (item) => {
-          if (typeof item === "string") {
-            if (item.length > 0) words.push(item);
-          } else if (Array.isArray(item)) {
-            for (const inner of item) if (!Array.isArray(inner)) add(inner);
-          }
-        };
-        try {
-          add(JSON.parse(value.value));
-        } catch {
-          return "";
-        }
-        return words.join(" ");
-      }
+      default:
+        if (!Array.isArray(value.value)) return "";
+        return value.value.map((item) => answered(item)).filter((item) => item.tag === "string" && item.value.length > 0).map((item) => item.value).join(" ").trim();
     }
   },
   value_into: (type, _arena, value) => valueInto(type, value),
-  value_of: (_arena, value) => {
+  value_of: (_expressions, _arena, value) => {
     if (value === null || value === undefined) return undefinedValue;
     if (value instanceof Value) return value;
     if (typeof value === "boolean") return new Value("boolean", value);
     if (typeof value === "number") return new Value("number", value);
     if (typeof value === "string") return new Value("string", value);
-    return new Value("json", writeJson(value));
+    return new Value("held", lay(value));
   },
-  value_rows: (_arena, value) => {
-    if (value.tag !== "json" || !isList(value)) return [];
-    return parsedOf(value).map(fromParsed);
-  },
+  value_rows: (_arena, value) => (value.tag === "held" && Array.isArray(value.value) ? Array.from(value.value, answeredItem) : []),
   value_member: (_arena, value, name) => {
-    if (value.tag !== "json" || isList(value)) return undefinedValue;
-    const parsed = parsedOf(value);
-    return Object.prototype.hasOwnProperty.call(parsed, name) ? fromParsed(parsed[name]) : undefinedValue;
+    if (value.tag !== "held" || Array.isArray(value.value)) return undefinedValue;
+    return Object.prototype.propertyIsEnumerable.call(value.value, name) ? answered(value.value[name]) : undefinedValue;
   },
   value_json: (_arena, value) => {
     switch (value.tag) {
@@ -879,10 +843,8 @@ const rt = {
         return value.value ? "true" : "false";
       case "number":
         return String(value.value);
-      case "string":
-        return JSON.stringify(value.value);
       default:
-        return value.value;
+        return JSON.stringify(value.value);
     }
   },
   value_tag: (_arena, value, tags) => {
@@ -899,7 +861,7 @@ const rt = {
       case "number":
         return w.writeAll(String(value.value));
       default:
-        return w.writeAll(escape(value.value));
+        return w.writeAll(escape(textOf(value)));
     }
   },
   write_value_attribute: (w, name, value) => {
@@ -914,25 +876,21 @@ const rt = {
       case "number":
         return w.writeAll(" " + name + '="' + String(value.value) + '"');
       default:
-        return w.writeAll(" " + name + '="' + escape(value.value) + '"');
+        return w.writeAll(" " + name + '="' + escape(textOf(value)) + '"');
     }
   },
-  write_json_field: (w, _arena, separator, name, value) => w.writeAll(separator + JSON.stringify(name) + ":" + writeJson(value)),
-  json_object: (_arena, fields) => rtObject(fields),
+  no_items: [],
+  no_fields: {},
+  null_value: nullValue,
   instance: (state, props) => new Instance(state, props),
   family_of: (store, held, parent) => ({ store, held, parent }),
-  family_state: (_arena, family, store, initial) => {
+  family_state: (_expressions, _arena, family, store, initial) => {
     for (let current = family; current; current = current.parent) {
-      if (current.store === store) return new Json(current.held.state_text());
+      if (current.store === store) return new Value("held", current.held.state_for());
     }
-    return new Json(initial);
+    return new Value("held", lay(initial));
   },
 };
-
-// `T.fill(rt.Json, …)` makes the JSON text the render writes as it is.
-const fillStructure = T.fill;
-T.fill = (type, value) => (type === rt.Json ? new Json(value.text) : fillStructure(type, value));
-T.array = (type, items) => items.map((item) => (type === rt.Json ? new Json(item.text) : T.convert(type, item)));
 
 // One component of the program drawn: its props read into its `Props` (a string prop
 // written by a call site, a number or a boolean as it was given), the markup of its

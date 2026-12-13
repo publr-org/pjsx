@@ -52,40 +52,6 @@ pub fn printable(e: *const ExpressionIR) bool {
     };
 }
 
-/// A constant expression (literals, and arrays and objects of them) as JSON; null for
-/// anything else.
-pub fn json(arena: std.mem.Allocator, e: *const ExpressionIR) Error!?[]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    if (!try write_json(&out.writer, e)) return null;
-    return out.written();
-}
-
-fn write_json(w: *std.Io.Writer, e: *const ExpressionIR) Error!bool {
-    switch (e.*) {
-        .literal => try write(w, e),
-        .array => |array| {
-            try w.writeByte('[');
-            for (array.items, 0..) |item, index| {
-                if (index > 0) try w.writeByte(',');
-                if (!try write_json(w, item)) return false;
-            }
-            try w.writeByte(']');
-        },
-        .object => |object| {
-            try w.writeByte('{');
-            for (object.fields, 0..) |field, index| {
-                if (index > 0) try w.writeByte(',');
-                try util.writeJsonString(w, field.name);
-                try w.writeByte(':');
-                if (!try write_json(w, field.value)) return false;
-            }
-            try w.writeByte('}');
-        },
-        else => return false,
-    }
-    return true;
-}
-
 /// A free name the expression reads, with where the IR says it comes from.
 pub const Reference = struct {
     name: []const u8,

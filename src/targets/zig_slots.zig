@@ -272,24 +272,20 @@ pub fn serverModule(arena: std.mem.Allocator, name: []const u8, slots: []const S
     return out.written();
 }
 
-/// The server program's entries: a module's slot table over a state, and a slot run
-/// on it with a scope, the value answered as JSON, or `undefined` (also for a
-/// function, which JSON leaves out).
+/// The server program's entries, over values the engine holds: no JSON text goes in or out.
+/// The engine makes a module's slot table over a state, runs a slot by name with a scope that
+/// stands over the instance's props, and reads the answer where it lies. `__publr_read` is an
+/// answer as JSON has it, asked for anything but a plain object or a list.
 pub const server_run =
     \\};
-    \\// A module's slots over one render instance (its state and props), made once
-    \\// per instance: the engine keeps the table and runs each slot on it with the
-    \\// rest of the slot's scope (rows, loop values), the props behind it.
-    \\globalThis.__publr_table = (module, instance) => {
-    \\  const { state, props } = JSON.parse(instance);
-    \\  const table = views[module](state);
-    \\  table.__props = props ?? {};
-    \\  return table;
-    \\};
-    \\globalThis.__publr_call = (table, slot, scope) => {
-    \\  const value = table[slot](Object.assign(Object.create(table.__props), JSON.parse(scope)));
-    \\  if (value === undefined || typeof value === "function") return "undefined";
-    \\  return JSON.stringify(value);
+    \\// A module's slots over one render instance's state, made once per instance.
+    \\globalThis.__publr_table = (module, state) => views[module](state);
+    \\// A value as JSON has it: a `Date` is its text, a boxed value itself, a function nothing.
+    \\globalThis.__publr_read = (value) => {
+    \\  if (value !== null && value !== undefined && typeof value.toJSON === "function") value = value.toJSON("");
+    \\  if (value instanceof Number || value instanceof String || value instanceof Boolean) value = value.valueOf();
+    \\  if (typeof value === "bigint") throw new TypeError("a BigInt is no value a page can hold");
+    \\  return typeof value === "function" || typeof value === "symbol" ? undefined : value;
     \\};
     \\
 ;

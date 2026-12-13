@@ -323,10 +323,10 @@ test "closed gap: loop locals reach component props, children and guards inside 
     try expectMatch(code, "\\.title = row\\.title,", "");
     try expectMatch(code, "\\.tone = \\(switch \\(row\\.tone\\) \\{ \\.@\"success\" => \\.@\"success\", \\.@\"accent\" => \\.@\"accent\", \\.@\"warning\" => \\.@\"warning\", \\}\\)", "");
     // A row's computed props and guards are the engine's, with the row as their scope.
-    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_1\", (try publr_state.text(arena)), .{ .row = row, })");
+    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_1\", publr_state, .{ .row = row, })");
     try expectContains(code, "if (rt.value_truthy((try rt.evaluate(");
-    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_2\", (try publr_state.text(arena)), .{ .row = row, })");
-    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_4\", (try publr_state.text(arena)), .{ .row = row, })");
+    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_2\", publr_state, .{ .row = row, })");
+    try expectContains(code, "arena, \"Switcher\", \"e_Switcher_4\", publr_state, .{ .row = row, })");
     try expectMatch(code, "const children_\\d+ = \\.\\{ \\.props = &props, \\.publr_family = publr_family, \\.publr_state = publr_state, \\.row = &row, \\};", "");
     try expectMatch(code, "const row = cap\\.row\\.\\*;\n\\s*_ = &row;\n\\s*try w\\.writeAll\\(\"<template data-p-template=\\\\\"Switcher-3\\\\\" data-p-if></template>\"\\);\n\\s*if \\(row\\.confirm\\)", "");
 }
@@ -628,7 +628,7 @@ test "closed gap: loop items and own state reach family components nested in fam
     try expectContains(code, "// slot e_Switcher_2: ({ row }) => `More for ${row.title}`");
     // The server-rendered rows: the label is the engine's, over the row.
     try expectContains(code, ".label = (try rt.value_into(?[]const u8, arena, (try rt.evaluate(");
-    try expectContains(code, "\"e_Switcher_2\", (try publr_state.text(arena)), .{ .row = row, })");
+    try expectContains(code, "\"e_Switcher_2\", publr_state, .{ .row = row, })");
     try expectMatch(code, "data-p-if=\\\\\"\\$row\\.can_start\\\\\"", "");
     // Own state inside the family's children: a list, a guard and a prop wire.
     try expectMatch(code, "data-p-for=\\\\\"base of \\$bases\\\\\"", "");
@@ -1358,7 +1358,7 @@ test "closed gap: an inline arrow hands a row's values to an action" {
     const script = try lowersScript(a, "Rows", source);
     try expectContains(script, "e_Rows_1: ({ index, item }) => JSON.stringify([index, item]),");
     try expectContains(script, "\"data-p-args-click\", (rt.evaluate(");
-    try expectContains(script, "\"e_Rows_1\", (publr_state.text(arena)), { \"index\": index, \"item\": item, })");
+    try expectContains(script, "\"e_Rows_1\", publr_state, { \"index\": index, \"item\": item, })");
 
     var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Rows.ptsx", .{})};
     var program = try pjsx.targets.zig.Program.init(a, &irs);
