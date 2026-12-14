@@ -1318,7 +1318,12 @@ const Transformer = struct {
                         carried = true;
                         action = true;
                     }
-                } else carried = true;
+                } else {
+                    // A shared store stays with the module: made once, not again for each root.
+                    for (declaration.declarations) |item| {
+                        if (item.init == null or !isPublrCall(item.init.?, "createStore")) carried = true;
+                    }
+                }
                 if (carried) for (declaration.declarations) |item| {
                     const id = item.id.?;
                     if (id.type != .Identifier) return errAt("a family module's declarations need identifier names", id);
@@ -1800,6 +1805,21 @@ test "a family root makes its module state once per instance and forwards the ex
     try expectNotContains(part, "click:toggle");
     try expectNotContains(part, "family(");
     try expectContains(part, "state.open");
+}
+
+test "a shared store beside a family's state stays with the module, made once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const code = try transformTest(arena.allocator(),
+        \\import { Publr } from "publr/dom";
+        \\export const state = Publr.reactive({ open: false });
+        \\const shell = Publr.createStore("shell", () => ({ state: { depth: 0 } }));
+        \\export const deeper = () => { shell.depth += 1; state.open = true; };
+        \\export function Shell({ children }) { return <div onClick={deeper}>{children}</div>; }
+    , "Shell.ptsx");
+
+    try expectContains(code, "  return { state, deeper };");
+    try expectContains(code, "\nconst shell = Publr.createStore(\"shell\"");
 }
 
 test "a family root carries refs, helpers and module effects and skips names its function declares" {

@@ -1233,6 +1233,9 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
                     state_statement = declaration;
                     continue;
                 }
+                // A shared store is made once, as the module loads, and read from there: a second
+                // one by its name is refused.
+                if (isPublrCall(init, "createStore")) continue;
                 if (init.type == .ArrowFunctionExpression or init.type == .FunctionExpression) {
                     if (exported) try actions.put(id.name, {});
                     carries = true;

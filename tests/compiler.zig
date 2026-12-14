@@ -331,6 +331,40 @@ test "a family root compiles to a store island with seeds and a generated regist
     try expectMatch(registration.code, "\"toggle\": \\(_dataset, context\\) => context\\?\\.event && toggle\\(context\\.event\\)", "");
 }
 
+test "a shared store beside a family's state is made once, never again for each root" {
+    var arena = Arena.init();
+    defer arena.deinit();
+    const registration = (lowerPjsxStoreRegistration(arena.a(), family_shared_store_source, "Shell.ptsx") catch |e| return report(e)).?;
+
+    try expectContains(registration.code, "shell.depth");
+    try expectNotContains(registration.code, "createStore(\"shell\"");
+
+    const module = createPjsxModule(arena.a(), family_shared_store_source, "Shell.ptsx", .{}) catch |e| return report(e);
+
+    try expectContains(module.component.shared_code.?, "const shell = Publr.createStore(\"shell\"");
+}
+
+const family_shared_store_source =
+    \\
+    \\import { Publr } from "publr-jsx";
+    \\
+    \\export const state = Publr.reactive({ open: false });
+    \\
+    \\const shell = Publr.createStore("shell", () => ({ state: { depth: 0 } }));
+    \\
+    \\export const deeper = () => {
+    \\  shell.depth += 1;
+    \\  state.open = true;
+    \\};
+    \\
+    \\export const shellProps = { children: { type: "node" } };
+    \\
+    \\export function Shell({ children }) {
+    \\  return <div onClick={deeper}>{children}</div>;
+    \\}
+    \\
+;
+
 test "a constant the state's initial value reads is declared before the state in the registration" {
     var arena = Arena.init();
     defer arena.deinit();
