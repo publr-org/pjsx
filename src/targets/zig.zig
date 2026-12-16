@@ -181,6 +181,9 @@ const Module = struct {
     props: []const Field,
     /// Nested structs and enums the props need, already rendered as Zig.
     prop_types: []const u8,
+    /// The type names those take, with the imports': the types the render declares beside
+    /// them (`[] as Row[]`'s items) never take one again.
+    type_names: TypeNames = .empty,
     root: *const NodeIR,
     bindings: []const compiler.LocalIR,
     semantics_version: u32,
@@ -740,6 +743,7 @@ fn adapt_module(arena: std.mem.Allocator, ir: *const compiler.ModuleIR) Error!Mo
         .file_stem = module_name_of(ir.filename),
         .props = props,
         .prop_types = prop_types.written(),
+        .type_names = type_names,
         .root = component.root,
         .bindings = component.locals,
         .semantics_version = ir.semantics_version,
@@ -1269,6 +1273,8 @@ const Generator = struct {
     /// The item structs and enums of asserted array literals (`[] as Row[]`),
     /// declared at file scope once per literal.
     asserted_types: std.ArrayList(u8) = .empty,
+    /// The module's type names, then those its asserted literals take; made on first use.
+    type_names: ?TypeNames = null,
     asserted_arrays: std.ArrayList(struct {
         expression: *const ExpressionIR,
         lowered: Lowered,
@@ -6770,8 +6776,7 @@ const Generator = struct {
                 .fields = fields_box,
             });
             var types: std.Io.Writer.Allocating = .init(gen.arena);
-            var type_names: TypeNames = .empty;
-            const adapted = try adapt_props(gen.arena, &schema, &types.writer, gen.module.name, &type_names);
+            const adapted = try adapt_props(gen.arena, &schema, &types.writer, gen.module.name, try gen.declared_names());
             try gen.asserted_types.appendSlice(gen.arena, types.written());
             const declared: Lowered = .{
                 .code = adapted[0].zig_type,
@@ -6801,6 +6806,14 @@ const Generator = struct {
         };
     }
 
+    /// The names the module's file scope declares so far: two asserted lists of one item type
+    /// (`dnssecSteps: [] as GuideStep[]`, `nameserverSteps: [] as GuideStep[]`) each declare
+    /// its nested types, under names of their own.
+    fn declared_names(gen: *Generator) Error!*TypeNames {
+        if (gen.type_names == null) gen.type_names = try gen.module.type_names.clone(gen.arena);
+        return &gen.type_names.?;
+    }
+
     /// An empty literal typed by its assertion: the item struct (and its
     /// enums) is declared at file scope and the literal is an empty slice of
     /// it.
@@ -6812,8 +6825,7 @@ const Generator = struct {
         const name = try gen.fresh("asserted");
         try schema.put(name, spec.*);
         var types: std.Io.Writer.Allocating = .init(gen.arena);
-        var type_names: TypeNames = .empty;
-        const fields = try adapt_props(gen.arena, &schema, &types.writer, gen.module.name, &type_names);
+        const fields = try adapt_props(gen.arena, &schema, &types.writer, gen.module.name, try gen.declared_names());
         try gen.asserted_types.appendSlice(gen.arena, types.written());
         const lowered: Lowered = .{
             .code = try std.fmt.allocPrint(gen.arena, "@as({s}, &.{{}})", .{fields[0].zig_type}),

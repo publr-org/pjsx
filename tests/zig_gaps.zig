@@ -2184,3 +2184,67 @@ test "a translated message may be a plain template, with its values free" {
         \\}
     );
 }
+
+const GuideTypes = struct {
+    fn load(_: *anyopaque, _: std.mem.Allocator, _: []const u8, specifier: []const u8) pjsx.Error!?pjsx.TypeSource {
+        if (!std.mem.eql(u8, specifier, "./Guide.ptsx")) return null;
+        return .{
+            .filename = "Guide.ptsx",
+            .code =
+            \\export type StepCopy = { label: string; value: string };
+            \\export type GuideStep = { title: string; copies: StepCopy[] };
+            ,
+        };
+    }
+};
+
+test "closed gap: two lists of one imported item type declare its nested types once each" {
+    // Cloud's DnsMove: `dnssecSteps: [] as GuideStep[]` and `nameserverSteps: [] as
+    // GuideStep[]`, `GuideStep` with `copies: StepCopy[]`. Each list declared its nested
+    // `CopiesItem` under the same name: "duplicate struct member name 'CopiesItem'".
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var context: u8 = 0;
+    const module = try pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\import type { GuideStep } from "./Guide.ptsx";
+        \\type Row = { name: string; copies: { label: string; value: string }[] };
+        \\export function Steps({ rows }: { rows: Row[] }) {
+        \\  const state = Publr.reactive({ first: [] as GuideStep[], second: [] as GuideStep[] });
+        \\  return <ul>
+        \\    {state.first.map((step) => <li>{step.title}</li>)}
+        \\    {state.second.map((step) => <li>{step.title}</li>)}
+        \\    {rows.map((row) => <li>{row.name}</li>)}
+        \\  </ul>;
+        \\}
+    , "Steps.ptsx", .{
+        .resolver = .{
+            .context = &context,
+            .load = GuideTypes.load,
+        },
+    });
+    var irs = [_]*const pjsx.compiler.ModuleIR{module};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    const code = program.listing(a, "Steps") catch |failure| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return failure;
+    };
+    var declared: std.StringHashMapUnmanaged(void) = .empty;
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "pub const ")) continue;
+        const rest = line["pub const ".len..];
+        const name = rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse continue];
+        if (declared.contains(name)) {
+            std.debug.print("\n{s} is declared twice in:\n{s}\n", .{ name, code });
+            return error.TestDuplicateDeclaration;
+        }
+        try declared.put(a, name, {});
+    }
+    try std.testing.expect(declared.contains("CopiesItem"));
+}
