@@ -215,14 +215,16 @@ pub const DeclarationIR = struct {
     /// through another helper: it runs only inside the module's own store, so no island may
     /// import it.
     store_bound: bool = false,
+    /// A capitalised function: a component, drawn rather than called. A capitalised
+    /// constant (`const STATES = {…}`) or a class is a helper like any other.
+    component: bool = false,
 
     /// A helper the module's islands and stores may carry: bound to no store, and not a
-    /// component (a capitalised function); a class is a helper whatever its name.
+    /// component.
     pub fn shared(declaration: DeclarationIR) bool {
         std.debug.assert(declaration.name.len > 0);
 
-        if (declaration.store_bound) return false;
-        return !std.ascii.isUpper(declaration.name[0]) or std.mem.startsWith(u8, declaration.code, "class ");
+        return !declaration.store_bound and !declaration.component;
     }
 };
 
@@ -549,6 +551,9 @@ fn expressionIR(allocator: Allocator, node: *Node, parsed: *const analyze.Parsed
             }
             var body_node = value.body;
             var locals: std.ArrayList(LocalIR) = .empty;
+            // `if (test) return value;` before the last return: the function chooses, as
+            // `test ? value : …` does. Setup comes before the first of them.
+            var early: std.ArrayList([2]*Node) = .empty;
             if (body_node != null and body_node.?.type == .BlockStatement) {
                 const statements = body_node.?.statements;
                 for (statements) |statement| {
@@ -556,6 +561,12 @@ fn expressionIR(allocator: Allocator, node: *Node, parsed: *const analyze.Parsed
                         body_node = statement.argument;
                         break;
                     }
+                    if (statement.type == .IfStatement) {
+                        const chosen = earlyReturn(statement) orelse break;
+                        try early.append(allocator, chosen);
+                        continue;
+                    }
+                    if (early.items.len > 0) break;
                     if (statement.type == .FunctionDeclaration and statement.id != null) {
                         try locals.append(allocator, .{
                             .name = statement.id.?.name,
@@ -576,14 +587,27 @@ fn expressionIR(allocator: Allocator, node: *Node, parsed: *const analyze.Parsed
                     } else if (statement.type != .EmptyStatement) break;
                 }
             }
-            const body: *const ExpressionIR = if (body_node != null and body_node.?.type == .BlockStatement)
+            var body: *const ExpressionIR = if (body_node != null and body_node.?.type == .BlockStatement)
                 try box(allocator, .{
                     .unsupported = .{
                         .feature = "statement-function",
                     },
                 })
+            else if (body_node) |returned|
+                try expressionIR(allocator, returned, &scoped)
             else
-                try expressionIR(allocator, body_node.?, &scoped);
+                try box(allocator, .absent);
+            var at = early.items.len;
+            while (at > 0) {
+                at -= 1;
+                body = try box(allocator, .{
+                    .conditional = .{
+                        .@"test" = try expressionIR(allocator, early.items[at][0], &scoped),
+                        .consequent = try expressionIR(allocator, early.items[at][1], &scoped),
+                        .alternate = body,
+                    },
+                });
+            }
             var parameters: util.StringList = .empty;
             for (value.params) |parameter| try parameters.append(allocator, try staticName(allocator, parameter) orelse "_");
             return box(allocator, .{
@@ -600,6 +624,20 @@ fn expressionIR(allocator: Allocator, node: *Node, parsed: *const analyze.Parsed
             },
         }),
     }
+}
+
+/// `if (test) return value;` or `if (test) { return value; }` as its test and value; null
+/// for anything else (an `else`, statements beside the return, a bare `return;`).
+fn earlyReturn(statement: *Node) ?[2]*Node {
+    if (statement.alternate != null) return null;
+    const condition = statement.test_ orelse return null;
+    var consequent = statement.consequent orelse return null;
+    if (consequent.type == .BlockStatement) {
+        if (consequent.statements.len != 1) return null;
+        consequent = consequent.statements[0];
+    }
+    if (consequent.type != .ReturnStatement) return null;
+    return .{ condition, consequent.argument orelse return null };
 }
 
 fn elementNameIR(allocator: Allocator, node: *Node) Allocator.Error!ElementNameIR {
@@ -972,6 +1010,8 @@ pub fn createPjsxModule(allocator: Allocator, given_source: []const u8, filename
     const parsed_value = try analyze.parsePjsx(allocator, source, filename, options);
     const parsed = try allocator.create(analyze.ParsedModule);
     parsed.* = parsed_value;
+    parsed.filename = filename;
+    parsed.resolver = resolver;
     const root = try nodeIR(allocator, parsed.component.root, parsed);
     var reactive: ?ReactiveIR = null;
     if (parsed.component.reactive) |r| {
@@ -1175,7 +1215,7 @@ fn assertedArray(allocator: Allocator, node: *Node, parsed: *const analyze.Parse
     while (current.type == .TSAsExpression or current.type == .TSNonNullExpression or current.type == .TSSatisfiesExpression or current.type == .ParenthesizedExpression) {
         if (current.type != .TSNonNullExpression and current.type != .ParenthesizedExpression) {
             const annotation = current.type_annotation orelse break;
-            const spec = @import("types.zig").assertedArray(allocator, parsed.program, parsed.canonical, "", annotation.slice(parsed.canonical)) orelse return null;
+            const spec = @import("types.zig").assertedArray(allocator, parsed.program, parsed.canonical, parsed.filename, annotation.slice(parsed.canonical), parsed.resolver) orelse return null;
             const boxed = try allocator.create(analyze.PropSchema);
             boxed.* = spec;
             return boxed;
@@ -1220,9 +1260,13 @@ fn moduleDeclarations(allocator: Allocator, parsed: *const analyze.ParsedModule,
         if (parsed.component.reactive) |reactive| if (util.eql(helper, reactive.state_name)) continue;
         if (parsed.family) |family| if (util.eql(helper, family.state_name)) continue;
         const stripped = try strip_types.stripTypes(allocator, src[declaration.start..declaration.end], filename);
+        const function = declaration.type == .FunctionDeclaration or
+            (declaration.type == .VariableDeclaration and declaration.declarations[0].init != null and
+                (declaration.declarations[0].init.?.type == .ArrowFunctionExpression or declaration.declarations[0].init.?.type == .FunctionExpression));
         try found.append(allocator, .{
             .name = helper,
             .code = std.mem.trim(u8, stripped, "\n "),
+            .component = function and std.ascii.isUpper(helper[0]),
         });
         try nodes.append(allocator, declaration);
     }

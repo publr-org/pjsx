@@ -209,6 +209,10 @@ pub const ParsedModule = struct {
     imported_family: ?ImportedFamily,
     /// The canonical (TSX) source the offsets refer to.
     canonical: []const u8,
+    /// The module's file and the resolver its imported types are read through, for types
+    /// read after parsing (`[] as Row[]`, `Row` naming an imported union).
+    filename: []const u8 = "",
+    resolver: ?@import("types.zig").Resolver = null,
 };
 
 pub const FiniteStringMaps = OrderedMap(OrderedMap([]const u8));
@@ -1379,6 +1383,7 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
             return err.fail("pjsx: {s}: {s}", .{ filename, message });
         },
     };
+    try @import("messages.zig").literalMessages(program, canonical.code, filename);
 
     var schemas = OrderedMap(*Schema).init(allocator);
     var components: std.ArrayList(ComponentAst) = .empty;

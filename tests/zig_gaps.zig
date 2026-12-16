@@ -1981,3 +1981,206 @@ test "closed gap: an item read by a plain index past either end fails the render
         try std.testing.expect(std.mem.indexOf(u8, code, "props.entries[") == null);
     }
 }
+
+test "closed gap: a component's helper with early returns, read in a list, is run by the server's engine" {
+    // Cloud's staff Projects page: `stateOf(row.state).label` with `stateOf` choosing by
+    // `if (…) return …;`. It failed the build with "a server value for an expression that
+    // is not compiled": a function with statements could not be carried to the engine.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try lowers(a, "Projects",
+        \\import { Publr } from "publr-jsx";
+        \\type Row = { slug: string; state: string };
+        \\export function Projects({ rows }: { rows: Row[] }) {
+        \\  const stateOf = (kind: string): { label: string; tone: string } => {
+        \\    if (kind === "held") return { label: Publr.t("Held"), tone: "error" };
+        \\    if (kind === "moving") { return { label: Publr.t("Moving"), tone: "info" }; }
+        \\    return { label: Publr.t("Unknown"), tone: "neutral" };
+        \\  };
+        \\  const state = Publr.reactive({ rows: rows });
+        \\  return <ul>{state.rows.map((row) => <li>{stateOf(row.state).label}</li>)}</ul>;
+        \\}
+    );
+    try expectContains(code, "((kind === \"held\") ? ({ \"label\": Publr.t(\"Held\"), \"tone\": \"error\" }) : ((kind === \"moving\") ? ");
+}
+
+test "closed gap: a module's capitalised constant reaches the browser beside its helpers" {
+    // Cloud's staff Projects page, first cut: rows read `STATES[row.state]`, a module
+    // constant. The server drew the page, but the browser's store lacked `STATES` (every
+    // capitalised name was taken for a component), so redrawing the rows threw.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\type Row = { slug: string; state: string };
+        \\const STATES: Record<string, { label: string }> = { held: { label: "Held" }, "": { label: "Unknown" } };
+        \\export function Projects({ rows }: { rows: Row[] }) {
+        \\  const state = Publr.reactive({ rows: rows });
+        \\  return <ul>{state.rows.map((row) => <li>{(STATES[row.state] ?? STATES[""]).label}</li>)}</ul>;
+        \\}
+    ;
+    var irs = [_]*const pjsx.compiler.ModuleIR{try pjsx.compiler.createPjsxModule(a, source, "Projects.ptsx", .{})};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    _ = program.listing(a, "Projects") catch |failure| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return failure;
+    };
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "const STATES = {");
+}
+
+test "closed gap: a component's constant text map is never captured by the children it draws" {
+    // Cloud's staff Projects page: `const NOTE_TONES: Record<string, string> = {…}` in the
+    // component, beside a `<Status>` with children. The map is lowered from its entries and
+    // never declared, yet the children's capture took `&local_1`: "use of undeclared
+    // identifier 'local_1'" when the generated Zig compiled.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compile(a, &.{
+        .{
+            "Badge.ptsx",
+            \\export function Badge({ children }: { children: JSX.Element }) {
+            \\  return <span>{children}</span>;
+            \\}
+        },
+        .{
+            "Notes.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Badge } from "./Badge.ptsx";
+            \\export function Notes() {
+            \\  const TONES: Record<string, string> = { good: "success", danger: "error" };
+            \\  const state = Publr.reactive({ open: false });
+            \\  return <div><Badge>{state.open ? "on" : "off"}</Badge></div>;
+            \\}
+        },
+    }, "Notes");
+    try std.testing.expect(std.mem.indexOf(u8, code, "local_1") == null);
+}
+
+const StatusTypes = struct {
+    fn load(_: *anyopaque, _: std.mem.Allocator, _: []const u8, specifier: []const u8) pjsx.Error!?pjsx.TypeSource {
+        if (!std.mem.eql(u8, specifier, "./Status.ptsx")) return null;
+        return .{
+            .filename = "Status.ptsx",
+            .code =
+            \\export const STATUS_TONES = ["neutral", "success", "error"] as const;
+            \\export type StatusTone = (typeof STATUS_TONES)[number];
+            ,
+        };
+    }
+};
+
+test "closed gap: `[] as Row[]` keeps its item fields when Row reads an imported type" {
+    // Cloud's staff Projects page: `rows: [] as Row[]` in the state, `Row` with
+    // `tone: StatusTone` from `@publr/ui/Status.ptsx`. The asserted type was read with no
+    // resolver, so the rows lost their fields: "member \"name\" of a string".
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var context: u8 = 0;
+    const module = try pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\import type { StatusTone } from "./Status.ptsx";
+        \\type Row = { name: string; tone: StatusTone };
+        \\export function Projects({ rows }: { rows: Row[] }) {
+        \\  const state = Publr.reactive({ rows: [] as Row[] });
+        \\  return <ul>{state.rows.map((row) => <li>{row.name}</li>)}</ul>;
+        \\}
+    , "Projects.ptsx", .{
+        .resolver = .{
+            .context = &context,
+            .load = StatusTypes.load,
+        },
+    });
+    var irs = [_]*const pjsx.compiler.ModuleIR{module};
+    var program = try pjsx.targets.zig.Program.init(a, &irs);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    const code = program.listing(a, "Projects") catch |failure| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return failure;
+    };
+    try expectContains(code, "data-p-text=\\\"$row.name\\\"");
+}
+
+test "closed gap: a literal list prop whose items read state is redrawn as the state changes" {
+    // Cloud's staff Projects page: `<SegmentedControl options={[{ …, pressed: state.only ===
+    // "all" }, …]} />`. The server drew the chosen option, but the list crossed with no wire,
+    // so the browser kept the first choice pressed after a click.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const code = try compile(a, &.{
+        .{
+            "Choices.ptsx",
+            \\export type Choice = { key: string; label: string; pressed: boolean };
+            \\export function Choices({ options }: { options: Choice[] }) {
+            \\  return <div>{options.map((option) => <button aria-pressed={option.pressed}>{option.label}</button>)}</div>;
+            \\}
+        },
+        .{
+            "Filter.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Choices } from "./Choices.ptsx";
+            \\export function Filter() {
+            \\  const state = Publr.reactive({ only: "all" });
+            \\  return <div><Choices options={[
+            \\    { key: "all", label: "All", pressed: state.only === "all" },
+            \\    { key: "held", label: "Held", pressed: state.only === "held" },
+            \\  ]} /></div>;
+            \\}
+        },
+    }, "Filter");
+    try expectContains(code, ".publr_bind_options = \"$e_Filter_");
+}
+
+test "a translated message is a literal string wherever the call is" {
+    // Dawid, 2026-12-16: only literal strings are messages. Cloud's staff Projects page wrote
+    // `Publr.t(STATES[row.state].label)`: it rendered English, and its words never reached the
+    // `.pot`. Refused in markup, in a helper the engine runs and in a browser handler alike.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try rejects(arena.allocator(), "Markup",
+        \\import { Publr } from "publr-jsx";
+        \\const STATES: Record<string, { label: string }> = { held: { label: "Held" } };
+        \\export function Markup({ kind }: { kind: string }) {
+        \\  return <p>{Publr.t(STATES[kind].label)}</p>;
+        \\}
+    , "Publr.t takes its texts as literal strings");
+    try rejects(arena.allocator(), "Plural",
+        \\import { Publr } from "publr-jsx";
+        \\export function Plural({ count, other }: { count: number; other: string }) {
+        \\  return <p>{Publr.tn("{count} project", other, count)}</p>;
+        \\}
+    , "Publr.tn takes its texts as literal strings");
+    try rejects(arena.allocator(), "Handler",
+        \\import { Publr } from "publr-jsx";
+        \\export function Handler({ word }: { word: string }) {
+        \\  const state = Publr.reactive({ said: "" });
+        \\  const say = () => {
+        \\    state.said = Publr.tx("button", `${word}!`);
+        \\  };
+        \\  return <button onClick={say}>{state.said}</button>;
+        \\}
+    , "Publr.tx takes its texts as literal strings");
+}
+
+test "a translated message may be a plain template, with its values free" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try lowers(arena.allocator(), "Free",
+        \\import { Publr } from "publr-jsx";
+        \\export function Free({ version, count }: { version: string; count: number }) {
+        \\  return <p>{Publr.t(`Every project is current`)} {Publr.t("On Publr {version}", { version: version })} {Publr.tn("{count} project", "{count} projects", count)}</p>;
+        \\}
+    );
+}

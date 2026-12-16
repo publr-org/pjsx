@@ -3247,6 +3247,15 @@ const Generator = struct {
                     std.zig.fmtId(attribute_name),
                     try gen.object_list(name, target, value.array.items),
                 });
+                // Items reading state (`pressed: state.only === "all"`): the browser redraws
+                // the list from its slot as the state changes.
+                if (target.list_transport and gen.template_depth == 0) {
+                    if (try gen.slot_call_for(value, .peek)) |peeked| if (peeked.live) {
+                        if (try gen.wire_spec(value)) |wired| {
+                            try fields.writer.print(" .publr_bind_{s} = {s},", .{ attribute_name, try zig_string(gen.arena, wired.spec) });
+                        }
+                    };
+                }
                 continue;
             }
 
@@ -3473,6 +3482,8 @@ const Generator = struct {
         try captured.writer.print(" .publr_family = {s},", .{gen.family_code});
         try gen.capture_state(&captured.writer);
         for (gen.locals.items) |local| {
+            // A map of texts is never declared: its reads are lowered from its entries.
+            if (local.type == .finite_map) continue;
             try captured.writer.print(" .{s} = &{s},", .{ local.name, local.name });
         }
         gen.props_used = true;
@@ -3636,6 +3647,7 @@ const Generator = struct {
             try captured.writer.print(" .publr_family = {s},", .{gen.family_code});
             try gen.capture_state(&captured.writer);
             for (gen.locals.items) |local| {
+                if (local.type == .finite_map) continue;
                 try captured.writer.print(" .{s} = &{s},", .{ local.name, local.name });
             }
 
@@ -3697,6 +3709,7 @@ const Generator = struct {
         }
 
         for (gen.locals.items) |local| {
+            if (local.type == .finite_map) continue;
             try gen.line("const {s} = cap.{s}.*;", .{ local.name, local.name });
             try gen.line("_ = &{s};", .{local.name});
         }
@@ -7631,6 +7644,12 @@ fn find_field(fields: []const Field, name: []const u8) ?Field {
 }
 
 fn string_of_literal(e: *const ExpressionIR) ?[]const u8 {
+    // A template with no `${…}` is a literal string too.
+    if (e.* == .template) {
+        const parts = e.template.parts;
+        if (parts.len == 0) return "";
+        return if (parts.len == 1 and parts[0] == .string) parts[0].string else null;
+    }
     if (e.* != .literal) return null;
     return if (e.literal == .string) e.literal.string else null;
 }

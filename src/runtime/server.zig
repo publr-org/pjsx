@@ -260,8 +260,14 @@ fn prop_value(comptime Target: type, arena: std.mem.Allocator, source: anytype) 
     switch (@typeInfo(Target)) {
         .@"struct" => |info| {
             var result: Target = undefined;
-            inline for (info.field_names, info.field_types) |name, Field| {
-                @field(result, name) = try prop_value(Field, arena, @field(source, name));
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                // A field the caller's item leaves out (an optional `icon?`) takes its
+                // default, as JavaScript reads it absent.
+                @field(result, name) = if (comptime @hasField(@TypeOf(source), name))
+                    try prop_value(Field, arena, @field(source, name))
+                else
+                    comptime attrs.defaultValue(Field) orelse
+                        @compileError("array prop item leaves out \"" ++ name ++ "\", which has no default");
             }
             return result;
         },
@@ -274,11 +280,40 @@ fn prop_value(comptime Target: type, arena: std.mem.Allocator, source: anytype) 
             }
             return try prop_value(info.child, arena, source);
         },
-        .@"enum" => return std.meta.stringToEnum(Target, @tagName(source)) orelse
+        .@"enum" => return std.meta.stringToEnum(Target, if (@TypeOf(source) == []const u8) source else @tagName(source)) orelse
             @panic("incompatible array prop enum"),
         else => {},
     }
     return source;
+}
+
+test "array props take a left-out field's default and a string for an enum" {
+    // `options={state.filters}` handing `{ key, label, pressed }` items to a component
+    // whose item type has `icon?: IconName`; an icon written as text in the state.
+    const Source = struct {
+        key: []const u8,
+        pressed: bool,
+        tone: []const u8,
+    };
+    const Target = struct {
+        key: []const u8,
+        pressed: bool,
+        tone: enum { neutral, warning },
+        icon: ?enum { search, close } = null,
+    };
+    const source: []const Source = &.{.{
+        .key = "held",
+        .pressed = true,
+        .tone = "warning",
+    }};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = try prop_array([]const Target, arena_state.allocator(), source);
+
+    try std.testing.expectEqualStrings("held", result[0].key);
+    try std.testing.expect(result[0].pressed);
+    try std.testing.expectEqual(.warning, result[0].tone);
+    try std.testing.expectEqual(null, result[0].icon);
 }
 
 test "array props cross module types with nested values and empty slices intact" {

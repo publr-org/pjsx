@@ -122,6 +122,7 @@ pub fn transformPjsx(allocator: Allocator, source: []const u8, options: Options)
         },
         else => return e,
     };
+    try @import("messages.zig").literalMessages(program, source, filename);
     var t = Transformer{
         .a = allocator,
         .source = source,
