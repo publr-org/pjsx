@@ -267,6 +267,8 @@ pub const LocalIR = struct {
 
 pub const ReactiveIR = struct {
     store: []const u8,
+    /// The name the component keeps its state under: what its compiled expressions read.
+    state_local: []const u8 = "state",
     actions: []const []const u8,
     refs: []const []const u8,
     initial: []const InitialIR = &.{},
@@ -1042,6 +1044,7 @@ pub fn createPjsxModule(allocator: Allocator, given_source: []const u8, filename
         }
         reactive = .{
             .store = r.wire_name,
+            .state_local = r.state_name,
             .actions = r.actions,
             .refs = try refNames(allocator, r.refs),
             .initial = if (r.foreign) &.{} else try initialIR(allocator, r.initial_state, parsed),

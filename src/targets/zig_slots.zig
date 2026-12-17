@@ -271,9 +271,11 @@ pub fn calls_intrinsic(slots: []const Slot) bool {
 
 /// One module in the server program: its state in, its slots out, after the
 /// helpers they read.
-pub fn serverModule(arena: std.mem.Allocator, name: []const u8, slots: []const Slot, declarations: []const compiler.DeclarationIR) Error![]const u8 {
+pub fn serverModule(arena: std.mem.Allocator, name: []const u8, state_local: []const u8, slots: []const Slot, declarations: []const compiler.DeclarationIR) Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("  {s}: (state) => {{\n", .{name});
+    // The state under the name the module keeps it (`counter`, a component's own values).
+    if (!std.mem.eql(u8, state_local, "state")) try out.writer.print("const {s} = state;\n", .{state_local});
     for (try read(arena, slots, declarations)) |helper| try out.writer.print("{s}\n", .{helper.code});
     try out.writer.writeAll("return {\n");
     for (slots) |slot| try out.writer.print("  {s}: {s},\n", .{ slot.name, slot.code });

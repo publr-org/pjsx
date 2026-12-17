@@ -218,6 +218,8 @@ const Module = struct {
         refs: []const []const u8,
         seed_exprs: []const Seed,
         initials: []const Initial,
+        /// The name the module's compiled expressions read its state under.
+        state_local: []const u8 = "state",
     };
     const Seed = struct {
         field: []const u8,
@@ -491,7 +493,7 @@ pub const Program = struct {
             const slots = program.server_slots.get(module.name) orelse continue;
             if (slots.len == 0) continue;
             const declarations = try program.server_declarations(arena, module);
-            try out.writer.print("{s}\n", .{try slots_file.serverModule(arena, module.name, slots, declarations)});
+            try out.writer.print("{s}\n", .{try slots_file.serverModule(arena, module.name, if (module.wire) |wire| wire.state_local else "state", slots, declarations)});
         }
         try out.writer.writeAll(slots_file.server_run);
         return out.written();
@@ -669,6 +671,7 @@ fn adapt_module(arena: std.mem.Allocator, ir: *const compiler.ModuleIR) Error!Mo
             .refs = reactive.refs,
             .seed_exprs = seed_exprs,
             .initials = try adapt_initials(arena, reactive.initial),
+            .state_local = reactive.state_local,
         };
     }
 
@@ -688,6 +691,7 @@ fn adapt_module(arena: std.mem.Allocator, ir: *const compiler.ModuleIR) Error!Mo
             .refs = family.refs,
             .seed_exprs = seed_exprs,
             .initials = try adapt_initials(arena, family.initial),
+            .state_local = family.state,
         };
     }
 
