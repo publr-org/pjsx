@@ -2255,14 +2255,14 @@ const update_family =
     \\export function Update({ children }: { children?: JSX.Element }) { return <section><p>{state.runs}</p>{children}</section>; }
 ;
 
-test "a family's state read beside its root, outside its island, is refused" {
+test "a family's state read beside its root lowers, naming the family's store" {
     // Cloud's project Details: `import { ProjectUpdate, state as update }`, `{update.runs}`
-    // beside `<ProjectUpdate />`. The browser's binding looked for the family's store among
-    // the read's ancestors and found none, so `({ update }) => update.runs` threw.
+    // beside `<ProjectUpdate />`. A plain path lowered to `$runs` read the module's own store
+    // (stayed at its first value); it names `update` now, and the browser takes the `update`
+    // island the read's own island drew.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const message = "`update.runs` reads the state of Update \\(imported as `update`\\) outside its island: this module draws `<Update>`";
     // In a compiled expression, in a plain path, in a guard, in a row and through a binding.
     for ([_][]const u8{
         "<dd>{update.runs !== \"\" ? update.runs : \"-\"}</dd>",
@@ -2280,11 +2280,29 @@ test "a family's state read beside its root, outside its island, is refused" {
             \\  return <div>{s}<Update /></div>;
             \\}}
         , .{read});
-        try rejectsSet(a, "Detail", &.{
+        _ = compile(a, &.{
             .{ "Update.ptsx", update_family },
             .{ "Detail.ptsx", detail },
-        }, message);
+        }, "Detail") catch |failure| {
+            std.debug.print("\n{s}\npjsx diagnostic: {s}\n", .{ read, pjsx.lastError() });
+            return failure;
+        };
     }
+    // The plain read keeps the store's name.
+    const plain = try compile(a, &.{
+        .{ "Update.ptsx", update_family },
+        .{
+            "Detail.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Update, state as update } from "./Update.ptsx";
+            \\export const state = Publr.reactive({ name: "" });
+            \\export function Detail() {
+            \\  return <div><h1>{state.name}</h1><Update /><p>{update.runs}</p></div>;
+            \\}
+        },
+    }, "Detail");
+    try expectContains(plain, "$update::runs");
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\\\"$runs\\\"") == null);
 }
 
 test "a family's state read inside its root's children or in a part drawn there lowers" {

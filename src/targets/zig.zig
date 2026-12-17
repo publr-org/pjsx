@@ -242,88 +242,6 @@ const Module = struct {
     };
 };
 
-/// Walks a module's markup outside one family root's elements for reads of that
-/// family's state, or of a binding computed from it.
-const OutsideIsland = struct {
-    arena: std.mem.Allocator,
-    state: []const u8,
-    root: []const u8,
-    derived: std.ArrayList(compiler.LocalIR),
-
-    /// The first read found, as written.
-    fn node(walk: *OutsideIsland, n: *const NodeIR) ?*const ExpressionIR {
-        switch (n.*) {
-            .element => |drawn| {
-                // Inside the root's element is the family's island.
-                if (drawn.name == .component and std.mem.eql(u8, drawn.name.component.name, walk.root)) return null;
-                for (drawn.attributes) |attribute| {
-                    // A handler runs in the browser's module code.
-                    if (attribute == .event) continue;
-                    if (walk.expression(attribute.value())) |read| return read;
-                }
-                for (drawn.children) |child| if (walk.node(child)) |read| return read;
-            },
-            .fragment => |fragment| for (fragment.children) |child| if (walk.node(child)) |read| return read,
-            .expression => |held| return walk.expression(held.value),
-            .text => {},
-        }
-        return null;
-    }
-
-    fn expression(walk: *OutsideIsland, e: *const ExpressionIR) ?*const ExpressionIR {
-        switch (e.*) {
-            .reference => |named| {
-                if (named.source == .prop) return null;
-                if (std.mem.eql(u8, named.name, walk.state)) return e;
-                for (walk.derived.items) |binding| if (std.mem.eql(u8, binding.name, named.name)) return binding.value;
-                return null;
-            },
-            .member => |member| {
-                // `update.runs` is named whole.
-                if (member.object.* == .reference and member.object.reference.source != .prop and std.mem.eql(u8, member.object.reference.name, walk.state)) return e;
-                if (walk.expression(member.object)) |read| return read;
-                if (member.property == .expression) return walk.expression(member.property.expression);
-                return null;
-            },
-            .unary => |unary| return walk.expression(unary.argument),
-            .operation => |operation| return walk.expression(operation.left) orelse walk.expression(operation.right),
-            .conditional => |conditional| return walk.expression(conditional.@"test") orelse
-                walk.expression(conditional.consequent) orelse
-                walk.expression(conditional.alternate),
-            .template => |template| {
-                for (template.parts) |part| if (part == .expression) if (walk.expression(part.expression)) |read| return read;
-                return null;
-            },
-            .array => |array| {
-                for (array.items) |item| if (walk.expression(item)) |read| return read;
-                return null;
-            },
-            .object => |object| {
-                for (object.fields) |field| if (walk.expression(field.value)) |read| return read;
-                return null;
-            },
-            .call => |call| {
-                if (walk.expression(call.callee)) |read| return read;
-                for (call.arguments) |argument| if (walk.expression(argument)) |read| return read;
-                return null;
-            },
-            .construct => |construct| {
-                if (walk.expression(construct.callee)) |read| return read;
-                for (construct.arguments) |argument| if (walk.expression(argument)) |read| return read;
-                return null;
-            },
-            .chain => |chain| return walk.expression(chain.expression),
-            // A list's row (`rows.map((row) => …)`); a parameter of the state's name hides it.
-            .function => |function| {
-                if (util.containsString(function.parameters, walk.state)) return null;
-                return walk.expression(function.body);
-            },
-            .node => |held| return walk.node(held.node),
-            .literal, .absent, .unsupported => return null,
-        }
-    }
-};
-
 /// A typed Zig expression the lowering produced.
 const Lowered = struct {
     code: []const u8,
@@ -1551,48 +1469,8 @@ const Generator = struct {
         return null;
     }
 
-    /// A family's state this module reads outside the family's island, where the browser has
-    /// no store of it: the module draws the family's root itself, so its own markup around
-    /// `<Root>` sits outside the root's `data-p-store`. Its server render would draw the
-    /// state's initial value, and the browser's binding would find no store to read (a slot
-    /// throws, a plain path reads this module's own store). Refused, saying what to write.
-    /// (The DOM target, drawn wholly in the browser, reaches the newest mounted root there.)
-    fn refuse_reads_outside_islands(gen: *Generator) Error!void {
-        for (gen.foreigns) |foreign| {
-            const local = foreign.state_local orelse continue;
-            // The family's root component as this module names it; a module that does not
-            // draw it may itself be drawn inside the family, which only its callers know.
-            const root = for (gen.module.imports) |import| {
-                if (std.mem.eql(u8, import.module, foreign.module_name) and util.startsWithUpper(import.local)) break import.local;
-            } else continue;
-            var outside: OutsideIsland = .{
-                .arena = gen.arena,
-                .state = local,
-                .root = root,
-                .derived = .empty,
-            };
-            // A component-body binding computed from the state (`const runs = update.runs`)
-            // is read where the binding is. Handlers (functions) run in the browser's module
-            // code, not here.
-            for (gen.module.bindings) |binding| {
-                if (binding.value.* == .function) continue;
-                if (outside.expression(binding.value)) |_| try outside.derived.append(gen.arena, binding);
-            }
-            const read = outside.node(gen.module.root) orelse continue;
-            const family = std.fs.path.stem(foreign.module_name);
-            return gen.fail(
-                "`{s}` reads the state of {s} (imported as `{s}`) outside its island: this module draws `<{s}>`, " ++
-                    "so its own markup sits outside {s}'s store, and the browser has no `{s}` to read there. " ++
-                    "Read it in {s}'s own markup, or in a part drawn between `<{s}>` and `</{s}>`; or keep the value in this module's own state; " ++
-                    "or share it through a named store both modules read (`Publr.createStore(\"name\", …)`, read as `Publr.stores.name.field`)",
-                .{ try expression_js.print(gen.arena, read), family, local, root, family, local, family, root, root },
-            );
-        }
-    }
-
     fn lower_module(gen: *Generator) Error![]const u8 {
         try gen.resolve_foreign();
-        try gen.refuse_reads_outside_islands();
 
         // A module that owns a store marks its root element as the island:
         // `data-p-store` (and the seed) belong on it. A root drawn by another
@@ -6266,8 +6144,17 @@ const Generator = struct {
     fn wire_spec(gen: *Generator, e: *const ExpressionIR) Error!?Wired {
         if (gen.wire_state_path(e)) |path| {
             if (path.spec.len == 0) return null; // the bare state object is not a wire
+            // A family's state this module imports names the family's store
+            // (`$update::runs`): read beside the family's root, no store of it is above.
+            const family_store: ?[]const u8 = if (!path.foreign) null else if (state_root_name(e)) |name|
+                if (gen.foreign_of_state(name)) |foreign| try gen.foreign_store(foreign) else null
+            else
+                null;
             return .{
-                .spec = try std.fmt.allocPrint(gen.arena, "${s}", .{path.spec}),
+                .spec = if (family_store) |named|
+                    try std.fmt.allocPrint(gen.arena, "${s}::{s}", .{ named, path.spec })
+                else
+                    try std.fmt.allocPrint(gen.arena, "${s}", .{path.spec}),
                 .own = path.own,
                 .foreign = path.foreign,
             };
@@ -8282,9 +8169,9 @@ test "a family root carries its store; parts wire to it through imports" {
     const part = try test_lower(arena, &sources, "Part");
     try std.testing.expect(std.mem.indexOf(u8, part, "aria-expanded=\\\"false\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, part, "data-open:$e_Part_2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, part, "aria-expanded:$open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, part, "aria-expanded:$root::open") != null);
     try std.testing.expect(std.mem.indexOf(u8, part, "// slot e_Part_2: ({ state }) => state.values.includes(Publr.dataset(\"value\"))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, part, "data-p-show=\\\"$open\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, part, "data-p-show=\\\"$root::open\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, part, "data-p-ref=\\\"panel\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, part, "data-p-portal") != null);
     try std.testing.expect(std.mem.indexOf(u8, part, "data-p-on=\\\"click:openDialog\\\"") != null);

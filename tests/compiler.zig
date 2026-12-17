@@ -401,7 +401,7 @@ test "a family part lowers imported state and actions onto the wire transport" {
 
     try expectNotContains(part, "data-p-store");
     try expectContains(part, "aria-expanded=\\\"false\\\"");
-    try expectContains(part, "data-p-bind=\\\"aria-expanded:$open\\\"");
+    try expectContains(part, "data-p-bind=\\\"aria-expanded:$disclosure::open\\\"");
     try expectContains(part, "data-p-on=\\\"click:toggle\\\"");
     try std.testing.expect((try lowerPjsxStoreRegistration(arena.a(), family_part_source, "DisclosureButton.ptsx")) == null);
 }
