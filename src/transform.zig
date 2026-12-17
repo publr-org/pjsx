@@ -1213,210 +1213,12 @@ const Transformer = struct {
 
     // ── Assemble ──────────────────────────────────────────────────────────
 
-    // ── Family roots ──────────────────────────────────────────────────────
-    //
-    // A module that exports `state = Publr.reactive(...)` is a family root:
-    // its parts import that store, the refs and the actions. The Zig target
-    // materializes the store per rendered root; here the module-level
-    // declarations move into a factory the runtime runs once per root
-    // instance, and the exports the parts import become stand-ins that reach
-    // the instance of the root they render under.
-
-    fn unwrapTs(node: *Node) *Node {
-        var current = node;
-        while (true) {
-            const t = current.type;
-            if (t == .ParenthesizedExpression or t == .TSAsExpression or t == .TSNonNullExpression or t == .TSSatisfiesExpression) {
-                current = current.expression orelse return current;
-            } else return current;
-        }
-    }
-
-    fn isPublrCall(node: *Node, name: Str) bool {
-        const call = unwrapTs(node);
-        if (call.type != .CallExpression) return false;
-        const callee = call.callee orelse return false;
-        if (callee.type != .MemberExpression or callee.computed) return false;
-        return (callee.object orelse return false).isIdentifier("Publr") and (callee.property orelse return false).isIdentifier(name);
-    }
-
-    fn containsPublrCall(node: *Node, name: Str) bool {
-        const Ctx = struct {
-            name: Str,
-            found: *bool,
-            fn visit(self: @This(), candidate: *Node) anyerror!void {
-                if (isPublrCall(candidate, self.name)) self.found.* = true;
-            }
-        };
-        var found = false;
-        ast.walk(node, Ctx{
-            .name = name,
-            .found = &found,
-        }, Ctx.visit) catch return false;
-        return found;
-    }
-
-    fn fileStem(filename: Str) Str {
-        const base = if (std.mem.lastIndexOfScalar(u8, filename, '/')) |i| filename[i + 1 ..] else filename;
-        return if (std.mem.indexOfScalar(u8, base, '.')) |i| base[0..i] else base;
-    }
-
-    fn isComponentName(name: Str) bool {
-        return name.len > 0 and name[0] >= 'A' and name[0] <= 'Z';
-    }
-
-    /// The family factory and the forwarded exports, appended to the module;
-    /// the carried statements are removed and the root component starts by
-    /// creating its instance. Null when the module declares no family.
-    fn lowerFamily(self: *Transformer, options: Options) Error!?Str {
-        var declares_family = false;
-        for (self.program.statements) |statement| {
-            if (statement.type != .ExportNamedDeclaration) continue;
-            const declaration = statement.declaration orelse continue;
-            if (declaration.type != .VariableDeclaration) continue;
-            for (declaration.declarations) |item| {
-                const id = item.id orelse continue;
-                if (id.isIdentifier("state") and item.init != null and isPublrCall(item.init.?, "reactive")) declares_family = true;
-            }
-        }
-        if (!declares_family) return null;
-
-        const stem = fileStem(options.filename orelse "");
-        var root_fn: ?*Node = null;
-        var first_component: ?*Node = null;
-        for (self.program.statements) |statement| {
-            if (statement.type != .ExportNamedDeclaration) continue;
-            const declaration = statement.declaration orelse continue;
-            if (declaration.type != .FunctionDeclaration or declaration.id == null) continue;
-            const name = declaration.id.?.name;
-            if (util.eql(name, stem)) root_fn = declaration;
-            if (first_component == null and isComponentName(name)) first_component = declaration;
-        }
-        const root = root_fn orelse first_component orelse return null;
-        const root_name = root.id.?.name;
-        const family = try self.f("{s}Family", .{self.runtime_name});
-        try self.used.put("family", {});
-
-        var body: std.ArrayList(u8) = .empty;
-        var names: StrList = .empty;
-        var lets = util.StringSet.init(self.a);
-        var forwards: std.ArrayList(u8) = .empty;
-        var forwarded = util.StringSet.init(self.a);
-        for (self.program.statements) |statement| {
-            const exported = statement.type == .ExportNamedDeclaration;
-            const declaration = (if (exported) statement.declaration else statement) orelse continue;
-            var carried = false;
-            var action = false;
-            if (declaration.type == .VariableDeclaration) {
-                if (exported) {
-                    var all_functions = declaration.declarations.len > 0;
-                    for (declaration.declarations) |item| {
-                        const init = if (item.init) |i| unwrapTs(i) else null;
-                        if (init == null or !init.?.isFunction()) all_functions = false;
-                        if (init != null and (isPublrCall(init.?, "reactive") or containsPublrCall(init.?, "ref"))) carried = true;
-                    }
-                    if (all_functions) {
-                        carried = true;
-                        action = true;
-                    }
-                } else {
-                    // A shared store stays with the module: made once, not again for each root.
-                    for (declaration.declarations) |item| {
-                        if (item.init == null or !isPublrCall(item.init.?, "createStore")) carried = true;
-                    }
-                }
-                if (carried) for (declaration.declarations) |item| {
-                    const id = item.id.?;
-                    if (id.type != .Identifier) return errAt("a family module's declarations need identifier names", id);
-                    try names.append(self.a, id.name);
-                    if (declaration.kind == .let) try lets.put(id.name, {});
-                    if (exported) {
-                        try forwarded.put(id.name, {});
-                        try forwards.appendSlice(self.a, try self.f("export const {s} = {s}.{s}({s});\n", .{ id.name, family, if (action) "action" else "field", try self.json(id.name) }));
-                    }
-                };
-            } else if (declaration.type == .FunctionDeclaration and declaration.id != null) {
-                const name = declaration.id.?.name;
-                if (declaration == root or isComponentName(name)) continue;
-                carried = true;
-                try names.append(self.a, name);
-                if (exported) {
-                    try forwarded.put(name, {});
-                    try forwards.appendSlice(self.a, try self.f("export const {s} = {s}.action({s});\n", .{ name, family, try self.json(name) }));
-                }
-            } else if (declaration.type == .ExpressionStatement and declaration.expression != null and isPublrCall(declaration.expression.?, "effect")) {
-                carried = true;
-            }
-            if (!carried) continue;
-            try self.remove_ranges.append(self.a, .{ statement.start, statement.end });
-            const text = try self.textFor(declaration);
-            try body.appendSlice(self.a, "  ");
-            try body.appendSlice(self.a, text);
-            if (text.len > 0 and text[text.len - 1] != ';' and text[text.len - 1] != '}') try body.appendSlice(self.a, ";");
-            try body.appendSlice(self.a, "\n");
-        }
-
-        // The root component creates its instance before its props are read
-        // (a children getter builds the parts), and its body reaches the
-        // carried locals that have no forwarded export. Every other component
-        // in the module reaches the ones it reads from the instance it renders
-        // under, the root's above it, never a second one.
-        if (root.body == null) return errAt("a family root needs a function body", root);
-        for (self.program.statements) |statement| {
-            const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
-            if (declaration.type != .FunctionDeclaration or declaration.id == null) continue;
-            if (declaration != root and !isComponentName(declaration.id.?.name)) continue;
-            const fn_body = declaration.body orelse continue;
-            var taken = util.StringSet.init(self.a);
-            for (declaration.params) |param| try collectPatternNames(param, &taken);
-            for (fn_body.statements) |st| try collectStatementDecls(st, &taken);
-            var private_locals: StrList = .empty;
-            for (names.items) |name| {
-                if (taken.has(name) or forwarded.has(name)) continue;
-                if (declaration != root) {
-                    var one = util.StringSet.init(self.a);
-                    try one.put(name, {});
-                    if (!try mentionsAny(self.a, fn_body, &one)) continue;
-                }
-                try private_locals.append(self.a, name);
-            }
-            if (private_locals.items.len > 0)
-                try self.ident_edits.append(self.a, .{
-                    .start = fn_body.start + 1,
-                    .end = fn_body.start + 1,
-                    .text = try self.f("\n  const {{ {s} }} = {s}.current();", .{ try util.join(self.a, private_locals.items, ", "), family }),
-                });
-        }
-        for (self.program.statements) |statement| {
-            if (statement.type == .ExportNamedDeclaration and statement.declaration == root) {
-                try self.ident_edits.append(self.a, .{
-                    .start = statement.start,
-                    .end = root.id.?.end,
-                    .text = try self.f("export const {s} = {s}.root(function {s}", .{ root_name, family, root_name }),
-                });
-                try self.ident_edits.append(self.a, .{
-                    .start = root.end,
-                    .end = root.end,
-                    .text = ");",
-                });
-            }
-        }
-
-        // A carried `let` is read through the instance as it is now, so a part
-        // sees what an action last assigned, as it would at module level.
-        var members: StrList = .empty;
-        for (names.items) |name| try members.append(self.a, if (lets.has(name)) try self.f("get {s}() {{ return {s}; }}, set {s}($$v) {{ {s} = $$v; }}", .{ name, name, name, name }) else name);
-        return try self.f("const {s} = {s}.family({s}, () => {{\n{s}  return {{ {s} }};\n}});\n{s}", .{ family, self.runtime_name, try self.json(root_name), body.items, try util.join(self.a, members.items, ", "), forwards.items });
-    }
-
     fn run(self: *Transformer, options: Options) Error!Result {
         try self.findComponents(self.program, 0);
         std.mem.sort(Edit, self.ident_edits.items, {}, lessEdit);
 
         var roots: NodeList = .empty;
         try self.findRoots(self.program, &roots);
-        const family_tail = try self.lowerFamily(options);
-        std.mem.sort(Edit, self.ident_edits.items, {}, lessEdit);
 
         var overwrites: std.ArrayList(Edit) = .empty;
         for (self.ident_edits.items) |edit| {
@@ -1452,9 +1254,6 @@ const Transformer = struct {
         try out.appendSlice(self.a, self.src(pos, @intCast(self.source.len)));
 
         var code: Str = try out.toOwnedSlice(self.a);
-        // The family block leads the module: imports hoist above it, and the
-        // root const that wraps the component needs it at evaluation.
-        if (family_tail) |tail| code = try util.concat(self.a, &.{ tail, code });
         if (!options.bare and self.used.count() > 0) {
             const import_line = try self.f("import * as {s} from {s};\n", .{ self.runtime_name, try self.json(options.runtime_import orelse "publr/dom") });
             code = try util.concat(self.a, &.{ import_line, code });
@@ -1786,116 +1585,36 @@ const family_part_source =
     \\
 ;
 
-test "a family root makes its module state once per instance and forwards the exports" {
+test "state at a module's top level stays the module's: one object every instance and importer share" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try transformTest(a, family_root_source, "Disclosure.ptsx");
-    try expectContains(root, "const $$domFamily = $$dom.family(\"Disclosure\", () => {");
-    try expectContains(root, "  const state = Publr.reactive({");
-    try expectContains(root, "  const toggle = (event) => {");
-    try expectContains(root, "  return { state, toggle };");
-    try expectContains(root, "export const state = $$domFamily.field(\"state\");");
-    try expectContains(root, "export const toggle = $$domFamily.action(\"toggle\");");
-    try expectContains(root, "export const Disclosure = $$domFamily.root(function Disclosure({ startOpen = false, children }) {\n  state.open = startOpen");
-    try expectNotContains(root, "$$domFamily.current()");
-    try expectContains(root, "export const disclosureProps = {");
-    try expectNotContains(root, "export const state = Publr.reactive");
+    try expectContains(root, "export const state = Publr.reactive({");
+    try expectContains(root, "export const toggle = (event) => {");
+    try expectContains(root, "export function Disclosure({ startOpen = false, children }) {\n  state.open = startOpen");
+    try expectNotContains(root, "family");
     try expectNotContains(root, "Publr.createLocalStore");
     const part = try transformTest(a, family_part_source, "DisclosureButton.ptsx");
-    try expectNotContains(part, "click:toggle");
-    try expectNotContains(part, "family(");
+    try expectContains(part, "import { state, toggle } from \"./Disclosure.js\";");
+    try expectNotContains(part, "family");
     try expectContains(part, "state.open");
 }
 
-test "a shared store beside a family's state stays with the module, made once" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const code = try transformTest(arena.allocator(),
-        \\import { Publr } from "publr/dom";
-        \\export const state = Publr.reactive({ open: false });
-        \\const shell = Publr.createStore("shell", () => ({ state: { depth: 0 } }));
-        \\export const deeper = () => { shell.depth += 1; state.open = true; };
-        \\export function Shell({ children }) { return <div onClick={deeper}>{children}</div>; }
-    , "Shell.ptsx");
-
-    try expectContains(code, "  return { state, deeper };");
-    try expectContains(code, "\nconst shell = Publr.createStore(\"shell\"");
-}
-
-test "a family root carries refs, helpers and module effects and skips names its function declares" {
+test "a component's own value is the call as written: each instance makes its own" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const code = try transformTest(arena.allocator(),
         \\import { Publr } from "publr-jsx";
-        \\export const state = Publr.reactive({ open: false });
-        \\export const root = Publr.ref();
-        \\let toggles = 0;
-        \\const KEYS = ["Enter", " "];
-        \\export function keydown(event: KeyboardEvent) {
-        \\  if (KEYS.includes(event.key)) toggles++;
+        \\const { state } = Publr;
+        \\export function Local() {
+        \\  const runs = state(0);
+        \\  return <button onClick={() => { runs.value = runs.value + 1; }}>{runs.value}</button>;
         \\}
-        \\Publr.effect(() => {
-        \\  console.log(state.open);
-        \\});
-        \\export const SIZES = ["sm", "md"];
-        \\export function Disclosure({ KEYS = [] }: { KEYS?: string[] }) {
-        \\  const toggles = 1;
-        \\  return <div ref={root}>{toggles}</div>;
-        \\}
-    , "Disclosure.ptsx");
-    try expectContains(code, "export const Disclosure = $$domFamily.root(function Disclosure($$p) { let $$p$d_KEYS;\n  const toggles = 1;");
-    try expectNotContains(code, "$$domFamily.current()");
-    try expectContains(code, "  let toggles = 0;");
-    try expectContains(code, "  Publr.effect(() => {");
-    try expectContains(code, "  return { state, root, get toggles() { return toggles; }, set toggles($$v) { toggles = $$v; }, KEYS, keydown };");
-    try expectContains(code, "export const root = $$domFamily.field(\"root\");");
-    try expectContains(code, "export const keydown = $$domFamily.action(\"keydown\");");
-    try expectContains(code, "export const SIZES = [\"sm\", \"md\"];");
-}
-
-test "a family root reaches carried locals without a forwarded export" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const code = try transformTest(arena.allocator(),
-        \\import { Publr } from "publr-jsx";
-        \\export const state = Publr.reactive({ open: false });
-        \\const options = () => [];
-        \\export function Menu() {
-        \\  return <ul data-count={options().length}>{state.open}</ul>;
-        \\}
-    , "Menu.ptsx");
-    try expectContains(code, "export const Menu = $$domFamily.root(function Menu() {\n  const { options } = $$domFamily.current();");
-    try expectContains(code, "$$dom.family(\"Menu\", () => {\n  const state = Publr.reactive({ open: false });\n  const options = () => [];\n  return { state, options };\n});\nexport const state = $$domFamily.field(\"state\");\n");
-}
-
-test "every component in a family module reaches the private values it reads from the instance" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const code = try transformTest(arena.allocator(),
-        \\export const state = Publr.reactive({ picks: 0 });
-        \\const prefix = "#";
-        \\let added = 1;
-        \\function label(id: number) { return prefix + id; }
-        \\export function Parts() {
-        \\  return <ul>{[1, 2].map((id) => <li key={id}><Item id={id} /></li>)}</ul>;
-        \\}
-        \\export function Item({ id }: { id: number }) {
-        \\  return <b>{label(id)}{state.picks}</b>;
-        \\}
-        \\function Summary({ prefix }: { prefix: string }) {
-        \\  return <p>{prefix}{added}</p>;
-        \\}
-        \\export function Plain() {
-        \\  return <i>{state.picks}</i>;
-        \\}
-    , "Parts.ptsx");
-    try expectContains(code, "return { state, prefix, get added() { return added; }, set added($$v) { added = $$v; }, label };");
-    try expectContains(code, "export const Parts = $$domFamily.root(function Parts() {\n  const { prefix, added, label } = $$domFamily.current();");
-    try expectContains(code, "export function Item($$p) {\n  const { label } = $$domFamily.current();");
-    try expectContains(code, "function Summary($$p) {\n  const { added } = $$domFamily.current();");
-    try expectContains(code, "export function Plain() {\n  return");
-    try expectNotContains(code, "$$domFamily.root(function Item");
+    , "Local.ptsx");
+    try expectContains(code, "export function Local() {\n  const runs = state(0);");
+    try expectContains(code, "$$dom.insert(() => runs.value)");
+    try expectNotContains(code, "own");
 }
 
 test "a map callback whose row is a JSX conditional lowers as a list of when rows" {

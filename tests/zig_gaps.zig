@@ -2363,3 +2363,91 @@ test "a family's state read inside its root's children or in a part drawn there 
         return failure;
     };
 }
+
+const shared_counter =
+    \\import { Publr } from "publr-jsx";
+    \\const { reactive } = Publr;
+    \\export const counter = reactive({ runs: 0 });
+    \\export function Shared() {
+    \\  return <section><p>Shared: {counter.runs}</p><button onClick={() => { counter.runs = counter.runs + 1; }}>+1</button></section>;
+    \\}
+;
+const local_counter =
+    \\import { Publr } from "publr-jsx";
+    \\const { state } = Publr;
+    \\export function Local() {
+    \\  const runs = state(0);
+    \\  return <section><p>Local: {runs.value}</p><button onClick={() => { runs.value = runs.value + 1; }}>+1</button></section>;
+    \\}
+;
+const pair_of_both =
+    \\import { Shared, counter } from "./Shared.ptsx";
+    \\import { Local } from "./Local.ptsx";
+    \\export function Pair() {
+    \\  return <div><Shared /> <Shared /><Local /> <Local /><p>Read beside: {counter.runs}</p></div>;
+    \\}
+;
+
+test "state at a module's top level is the module's one store; a component's own values are its instance's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, shared_counter, "Shared.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, local_counter, "Local.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, pair_of_both, "Pair.ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    const shared = try program.listing(a, "Shared");
+    const local = try program.listing(a, "Local");
+    const pair = try program.listing(a, "Pair");
+    const stores = try program.storesFile(a);
+    // Each `<Shared />` is an island of the one `shared` store; each `<Local />` has its own.
+    try expectContains(shared, "<section data-p-store=\\\"shared\\\"");
+    try expectContains(local, "<section data-p-store=\\\"local\\\"");
+    try expectContains(local, "data-p-text=\\\"$runs\\\"");
+    // The read beside names the module's store, wherever it sits.
+    try expectContains(pair, "data-p-text=\\\"$shared::runs\\\"");
+    try expectContains(stores, "Publr.createModuleStore(\"shared\", () => {\n  const counter = Publr.reactive({ runs: 0 });");
+    try expectContains(stores, "    state: counter,");
+    try expectContains(stores, "Publr.createLocalStore(\"local\", () => {");
+    try expectContains(stores, "const own = Publr.reactive({ runs: 0 });");
+    // The handlers written in place run as the stores' actions.
+    try expectContains(shared, "data-p-on=\\\"click:onClick2\\\"");
+    try expectContains(stores, "const onClick2 = () => { own.runs = own.runs + 1; };");
+    try expectContains(stores, "const onClick2 = () => { counter.runs = counter.runs + 1; };");
+}
+
+test "a component's own value is read and written as `.value`, and kept with Publr.state alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try rejects(arena.allocator(), "Bare",
+        \\import { Publr } from "publr-jsx";
+        \\export function Bare() {
+        \\  const runs = Publr.state(0);
+        \\  return <p title={runs}>{runs.value}</p>;
+        \\}
+    , "`runs` is a component's own value: read and write it as `runs.value`");
+    try rejects(arena.allocator(), "Both",
+        \\import { Publr } from "publr-jsx";
+        \\export function Both() {
+        \\  const runs = Publr.state(0);
+        \\  const state = Publr.reactive({ open: false });
+        \\  return <p>{runs.value}{state.open}</p>;
+        \\}
+    , "with `Publr.state\\(…\\)` or with one `Publr.reactive");
+    // Two values of one component: one store of its own, each value a field.
+    const code = try lowers(arena.allocator(), "Two",
+        \\import { Publr } from "publr-jsx";
+        \\export function Two({ start = 0 }: { start?: number }) {
+        \\  const runs = Publr.state(start);
+        \\  const open = Publr.state(false);
+        \\  return <button aria-expanded={open.value} onClick={() => { open.value = !open.value; runs.value += 1; }}>{runs.value}</button>;
+        \\}
+    );
+    try expectContains(code, "data-p-store=\\\"two\\\"");
+    try expectContains(code, "data-p-bind=\\\"aria-expanded:$open\\\"");
+}

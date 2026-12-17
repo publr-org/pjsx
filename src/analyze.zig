@@ -1225,9 +1225,8 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
                     continue;
                 });
                 if (isPublrCall(init, "reactive")) {
-                    if (!exported) return err.failMsg("pjsx: a module-level reactive family store must be exported");
-                    if (!util.eql(id.name, "state")) return err.failMsg("pjsx: a module-level family store must be exported as `state`");
-                    if (state_name != null) return err.failMsg("pjsx: a module may declare one family store");
+                    // State at the module's top level, under any name: one object on the page.
+                    if (state_name != null) return err.failMsg("pjsx: a module may declare one `Publr.reactive` at its top level");
                     const input = if (init.arguments.len > 0) init.arguments[0] else null;
                     if (input == null or unwrap(input.?).type != .ObjectExpression) {
                         return err.failMsg("pjsx: reactive() needs a statically analyzable object");
@@ -1376,14 +1375,19 @@ pub const Options = struct {
 pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8, options: Options) Error!ParsedModule {
     const resolver = options.resolver;
     const canonical = try canonicalize_mod.canonicalize(allocator, source);
-    const program = parser.parse(allocator, canonical.code, filename) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        error.Pjsx => {
-            const message = try allocator.dupe(u8, err.message());
-            return err.fail("pjsx: {s}: {s}", .{ filename, message });
-        },
-    };
-    try @import("messages.zig").literalMessages(program, canonical.code, filename);
+    var code = canonical.code;
+    var program = try parseNamed(allocator, code, filename);
+    try @import("messages.zig").literalMessages(program, code, filename);
+    // A component's own values (`Publr.state`) become a store of the instance's own.
+    if (try @import("body_state.zig").lower(allocator, program, code)) |lowered| {
+        code = lowered;
+        program = try parseNamed(allocator, code, filename);
+    }
+    // Handlers written in place on the elements of a component that keeps state get names.
+    if (try @import("body_state.zig").hoistHandlers(allocator, program, code)) |hoisted| {
+        code = hoisted;
+        program = try parseNamed(allocator, code, filename);
+    }
 
     var schemas = OrderedMap(*Schema).init(allocator);
     var components: std.ArrayList(ComponentAst) = .empty;
@@ -1424,7 +1428,7 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
 
     const component = components.items[0];
     const schema_name = try util.concat(allocator, &.{ try util.lowerFirst(allocator, component.name), "Props" });
-    const inferred = if (schemas.has(schema_name)) null else try @import("types.zig").infer(allocator, program, canonical.code, filename, component.fn_node, resolver);
+    const inferred = if (schemas.has(schema_name)) null else try @import("types.zig").infer(allocator, program, code, filename, component.fn_node, resolver);
     const schema = if (inferred) |result| result.schema else schemas.get(schema_name).?;
 
     for (component.prop_bindings.values()) |prop_name| {
@@ -1434,7 +1438,7 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
 
     const family = try familyBinding(allocator, program, component.fn_node, component.name);
     if (family != null and component.reactive != null) {
-        return err.fail("pjsx: {s} cannot declare both a family store and component-local reactive state", .{component.name});
+        return err.fail("pjsx: {s} keeps state at its module's top level and its own values in its body; on a site an element carries one store: draw the values of its own in a component of their own", .{component.name});
     }
 
     return .{
@@ -1445,7 +1449,7 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
         .schema_name = schema_name,
         .family = family,
         .imported_family = try importedFamilyBindings(allocator, program),
-        .canonical = canonical.code,
+        .canonical = code,
     };
 }
 
@@ -1841,4 +1845,36 @@ test "finite string maps are collected from module-level literal objects" {
     try std.testing.expectEqualStrings("text-success", maps.get("toneClass").?.get("published").?);
     const classes = try collectClassTokens(a, &parsed);
     try std.testing.expectEqual(@as(usize, 2), classes.len);
+}
+
+fn parseNamed(allocator: Allocator, code: []const u8, filename: []const u8) Error!*Node {
+    return parser.parse(allocator, code, filename) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Pjsx => {
+            const message = try allocator.dupe(u8, err.message());
+            return err.fail("pjsx: {s}: {s}", .{ filename, message });
+        },
+    };
+}
+
+/// The name the module `specifier` (imported by `parsed`) keeps its top-level state under
+/// (`export const counter = Publr.reactive(…)`): read through the module's resolver, else
+/// `state`.
+pub fn moduleStateName(allocator: Allocator, parsed: *const ParsedModule, specifier: []const u8) Error![]const u8 {
+    const resolver = parsed.resolver orelse return "state";
+    const loaded = (try resolver.load(resolver.context, allocator, parsed.filename, specifier)) orelse return "state";
+    const canonical = try canonicalize_mod.canonicalize(allocator, loaded.code);
+    const program = parser.parse(allocator, canonical.code, loaded.filename) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Pjsx => return "state",
+    };
+    for (program.statements) |statement| {
+        const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
+        if (declaration.type != .VariableDeclaration) continue;
+        for (declaration.declarations) |item| {
+            const init = unwrap(item.init orelse continue);
+            if (item.id.?.type == .Identifier and isPublrCall(init, "reactive")) return item.id.?.name;
+        }
+    }
+    return "state";
 }

@@ -315,7 +315,7 @@ const family_part_source =
     \\
 ;
 
-test "a family root compiles to a store island with seeds and a generated registration" {
+test "module-level state compiles to the module's one store on the page, its root seeded" {
     var arena = Arena.init();
     defer arena.deinit();
     const zig_out = try zigCode(arena.a(), family_root_source, "Disclosure.ptsx");
@@ -325,7 +325,7 @@ test "a family root compiles to a store island with seeds and a generated regist
 
     const registration = (lowerPjsxStoreRegistration(arena.a(), family_root_source, "Disclosure.ptsx") catch |e| return report(e)).?;
     try expectEqualStrings("disclosure", registration.name);
-    try expectMatch(registration.code, "Publr\\.createLocalStore\\(\"disclosure\"", "");
+    try expectMatch(registration.code, "Publr\\.createModuleStore\\(\"disclosure\"", "");
     try expectMatch(registration.code, "open: false", "");
     try expectMatch(registration.code, "get label\\(\\)", "");
     try expectMatch(registration.code, "\"toggle\": \\(_dataset, context\\) => context\\?\\.event && toggle\\(context\\.event\\)", "");
@@ -406,7 +406,7 @@ test "a family part lowers imported state and actions onto the wire transport" {
     try std.testing.expect((try lowerPjsxStoreRegistration(arena.a(), family_part_source, "DisclosureButton.ptsx")) == null);
 }
 
-test "a family root that reads another family's state finds that family's island around it" {
+test "a module that reads another module's state reads that module's one store on the page" {
     var arena = Arena.init();
     defer arena.deinit();
     const counter_source =
@@ -421,8 +421,8 @@ test "a family root that reads another family's state finds that family's island
         \\}
     ;
     const registration = (lowerPjsxStoreRegistration(arena.a(), counter_source, "Counter.ptsx") catch |e| return report(e)).?;
-    try expectMatch(registration.code, "Publr\\.createLocalStore\\(\"counter\", \\(\\{ above \\}\\) => \\{", "");
-    try expectMatch(registration.code, "const disclosure = above\\(\"disclosure\"\\);", "");
+    try expectMatch(registration.code, "Publr\\.createModuleStore\\(\"counter\", \\(\\{ moduleState \\}\\) => \\{", "");
+    try expectMatch(registration.code, "const disclosure = moduleState\\(\"disclosure\"\\);", "");
 }
 
 test "an object key or member name spelling a prop does not seed state from it" {
@@ -2216,15 +2216,15 @@ test "a stores file for some modules registers only theirs, importing the runtim
 
     const all = try program.storesFile(a);
     try expectContains(all, "import { Publr } from \"./publr.js\";");
-    try expectContains(all, "createLocalStore(\"disclosure\"");
-    try expectContains(all, "createLocalStore(\"drawer\"");
+    try expectContains(all, "createModuleStore(\"disclosure\"");
+    try expectContains(all, "createModuleStore(\"drawer\"");
 
     program.stores_of = &.{"Drawer"};
     program.runtime_path = "../../publr.js";
     const own = try program.storesFile(a);
     try expectContains(own, "import { Publr } from \"../../publr.js\";");
-    try expectContains(own, "createLocalStore(\"drawer\"");
-    try std.testing.expect(std.mem.indexOf(u8, own, "createLocalStore(\"disclosure\"") == null);
+    try expectContains(own, "createModuleStore(\"drawer\"");
+    try std.testing.expect(std.mem.indexOf(u8, own, "createModuleStore(\"disclosure\"") == null);
 }
 
 test "a prop the store's browser code reads rides in the seed and reaches the factory" {
