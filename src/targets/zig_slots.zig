@@ -63,10 +63,12 @@ pub fn factoryMember(arena: std.mem.Allocator, slots: []const Slot) Error![]cons
 /// A store registration with its slots added to the object its factory returns.
 pub fn withFactoryMember(arena: std.mem.Allocator, registration: []const u8, slots: []const Slot) Error![]const u8 {
     if (slots.len == 0) return registration;
-    const closing = "  };\n});";
-    if (!std.mem.endsWith(u8, registration, closing)) return err.fail("a store registration does not end its factory as expected", .{});
-    const head = registration[0 .. registration.len - closing.len];
-    return std.mem.concat(arena, u8, &.{ head, try factoryMember(arena, slots), closing });
+    // `  };\n});`, or `  };\n}, "MenuContext");` for a context's store.
+    const end = "  };\n}";
+    const at = std.mem.lastIndexOf(u8, registration, end) orelse return err.fail("a store registration does not end its factory as expected", .{});
+    const rest = registration[at + end.len ..];
+    if (!std.mem.startsWith(u8, rest, ");") and !std.mem.startsWith(u8, rest, ", ")) return err.fail("a store registration does not end its factory as expected", .{});
+    return std.mem.concat(arena, u8, &.{ registration[0..at], try factoryMember(arena, slots), registration[at..] });
 }
 
 /// A module without a store of its own: its slots, registered with the stores

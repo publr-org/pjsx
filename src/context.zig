@@ -383,6 +383,17 @@ const ValueWalk = struct {
 
     fn node(self: @This(), n: *Node) Error!void {
         for (self.skip) |item| if (item == n) return;
+        // A function that declares one of the names again reads its own.
+        if (n.isFunction()) {
+            const declared = try declaredBy(self.a, n);
+            var kept = util.StringSet.init(self.a);
+            for (self.names.keys()) |item| if (!declared.has(item)) try kept.put(item, {});
+            if (kept.count() != self.names.count()) {
+                var inner = self;
+                inner.names = &kept;
+                return inner.children(n);
+            }
+        }
         switch (n.type) {
             .Identifier => if (self.names.has(n.name)) {
                 return err.fail("pjsx: `{s}` is a value the root of `{s}` keeps: read and write it as `{s}.value`", .{ n.name, self.context, n.name });
@@ -407,6 +418,10 @@ const ValueWalk = struct {
             },
             else => {},
         }
+        return self.children(n);
+    }
+
+    fn children(self: @This(), n: *Node) Error!void {
         for (ast.childFields(n.type)) |field| {
             if (field[1]) {
                 for (ast.getList(n, field[0])) |child| if (child) |next| try self.node(next);
@@ -548,6 +563,19 @@ const PartWalk = struct {
 
     fn node(self: *PartWalk, n: *Node) Error!void {
         for (self.skip) |item| if (item == n) return;
+        // A function that declares one of the names again reads its own.
+        if (n.isFunction()) {
+            const declared = try declaredBy(self.a, n);
+            var kept = util.OrderedMap([]const u8).init(self.a);
+            for (self.fields.keys(), self.fields.values()) |local, provided| if (!declared.has(local)) try kept.put(local, provided);
+            const whole_hidden = if (self.whole) |whole| declared.has(whole) else false;
+            if (kept.count() != self.fields.count() or whole_hidden) {
+                var inner = self.*;
+                inner.fields = &kept;
+                if (whole_hidden) inner.whole = null;
+                return inner.children(n);
+            }
+        }
         switch (n.type) {
             .Identifier => {
                 if (self.fields.get(n.name)) |provided| {
@@ -608,6 +636,10 @@ const PartWalk = struct {
             },
             else => {},
         }
+        return self.children(n);
+    }
+
+    fn children(self: *PartWalk, n: *Node) Error!void {
         for (ast.childFields(n.type)) |field| {
             if (field[1]) {
                 for (ast.getList(n, field[0])) |child| if (child) |next| try self.node(next);
@@ -802,4 +834,12 @@ fn keepsValues(program: *Node, body: *Node) bool {
         }, Ctx.found)) return true;
     }
     return false;
+}
+
+/// The names a function declares: its parameters and the locals in its body.
+fn declaredBy(a: Allocator, n: *Node) Error!util.StringSet {
+    var names = util.StringSet.init(a);
+    for (n.params) |param| try body_state.patternNames(param, &names);
+    if (n.body) |body| try declaredWithin(body, &names);
+    return names;
 }
