@@ -36,16 +36,25 @@ pub fn factoryMember(arena: std.mem.Allocator, slots: []const Slot) Error![]cons
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll("    expressions: {\n");
     for (slots) |slot| {
-        if (slot.carried.len == 0) {
+        if (slot.carried.len == 0 and slot.foreign == null) {
             try out.writer.print("      {s}: {s},\n", .{ slot.name, slot.code });
             continue;
         }
         // The scope the binding hands, the carried props read from the store's own.
         try out.writer.print("      {s}: ((run) => (scope) => run(new Proxy(scope, {{ get: (target, key) => ", .{slot.name});
-        for (slot.carried, 0..) |name, at| {
-            try out.writer.print("{s}key === \"{s}\"", .{ if (at > 0) " || " else "", name });
+        if (slot.carried.len > 0) {
+            for (slot.carried, 0..) |name, at| {
+                try out.writer.print("{s}key === \"{s}\"", .{ if (at > 0) " || " else "", name });
+            }
+            try out.writer.writeAll(" ? props?.[key] : ");
         }
-        try out.writer.print(" ? props?.[key] : target[key] }})))({s}),\n", .{slot.code});
+        // A family's state the module imports, read from the nearest island of the family's
+        // store around the binding (`store::field`, as a binding's `$` path names it): the
+        // factory's scope has no store of that name, and the instance's own is not it.
+        if (slot.foreign) |foreign| {
+            try out.writer.print("key === \"{s}\" ? new Proxy({{}}, {{ get: (_, field) => typeof field === \"string\" ? target[\"{s}::\" + field] : undefined }}) : ", .{ foreign.local, foreign.store });
+        }
+        try out.writer.print("target[key] }})))({s}),\n", .{slot.code});
     }
     try out.writer.writeAll("    },\n");
     return out.written();

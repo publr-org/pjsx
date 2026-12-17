@@ -2309,6 +2309,29 @@ test "a family's state read inside its root's children or in a part drawn there 
         return failure;
     };
     try expectContains(inside, "// slot e_Detail_1: ({ update }) => ((update.runs !== \"\") ? update.runs : \"-\")");
+    // The slot sits in Detail's store, made before Update's: in the browser it reads
+    // `update` from the nearest `update` island around the binding, not from Detail's
+    // scope, which has none (it threw `Cannot read properties of undefined`).
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, update_family, "Update.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\import { Update, state as update } from "./Update.ptsx";
+        \\export const state = Publr.reactive({ name: "" });
+        \\export function Detail() {
+        \\  return <div><h1>{state.name}</h1><Update><dd>{update.runs !== "" ? `ran ${update.runs}` : "-"}</dd></Update></div>;
+        \\}
+    , "Detail.ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    _ = try program.listing(a, "Detail");
+    const stores = try program.storesFile(a);
+    try expectContains(stores,
+        \\      e_Detail_1: ((run) => (scope) => run(new Proxy(scope, { get: (target, key) => key === "update" ? new Proxy({}, { get: (_, field) => typeof field === "string" ? target["update::" + field] : undefined }) : target[key] })))(({ update }) => ((update.runs !== "") ? `ran ${update.runs}` : "-")),
+    );
     // A part that does not draw the root may be drawn inside it: only its callers know.
     _ = compile(a, &.{
         .{ "Update.ptsx", update_family },
