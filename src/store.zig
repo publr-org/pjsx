@@ -796,7 +796,7 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
     // State at a module's top level is one object on the page, shared by every instance and
     // every module that imports it, as in JavaScript; state in a component's body is the
     // instance's own.
-    // A context's (`Publr.context`) is one for each root the module's component draws.
+    // A context's (`Publr.context`, `context.zig`) is one for each root that provides it.
     const is_context = parsed.component.reactive == null and parsed.family != null and parsed.family.?.context;
     const register = if (is_context) "Publr.createContextStore" else if (parsed.component.reactive == null) "Publr.createModuleStore" else "Publr.createLocalStore";
     const store_name = try jsonString(a, reactive.wire_name);
@@ -821,7 +821,8 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
     try code.appendSlice(a, try fmt(a, "    actions: {{\n      {s}\n    }},\n", .{actions}));
     if (refs.len > 0) try code.appendSlice(a, try fmt(a, "    refs: {{\n      {s}\n    }},\n", .{refs}));
     try code.appendSlice(a, "  };\n");
-    try code.appendSlice(a, "});\n");
+    // A context names itself, for a part drawn outside every root of it.
+    try code.appendSlice(a, if (is_context) try fmt(a, "}}, {s});\n", .{try jsonString(a, reactive.state_name)}) else "});\n");
 
     return .{
         .name = reactive.wire_name,

@@ -183,8 +183,8 @@ pub const FamilyBinding = struct {
     actions: []const []const u8,
     refs: []const RefBinding,
     seed_assignments: []const SeedAssignment,
-    /// Declared with `Publr.context(…)`: one store for each root the module's component
-    /// draws, which the parts drawn inside that root read; else one store on the page.
+    /// A context (`context.zig` lowers its root to `Publr.context({…})`): one store for each
+    /// root, which the parts drawn inside that root read; else one store on the page.
     context: bool = false,
 };
 
@@ -1442,6 +1442,12 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
     var code = canonical.code;
     var program = try parseNamed(allocator, code, filename);
     try @import("messages.zig").literalMessages(program, code, filename);
+    // A context's root keeps its values as a store for each root; its parts read the
+    // nearest root's.
+    if (try @import("context.zig").lower(allocator, program, code)) |lowered| {
+        code = lowered;
+        program = try parseNamed(allocator, code, filename);
+    }
     // A component's own values (`Publr.state`) become a store of the instance's own.
     if (try @import("body_state.zig").lower(allocator, program, code)) |lowered| {
         code = lowered;

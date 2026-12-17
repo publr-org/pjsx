@@ -144,7 +144,7 @@ pub fn lower(a: Allocator, program: *Node, code: []const u8) Error!?[]const u8 {
 }
 
 /// `Publr.name(…)`, or `local(…)` where `const { name: local } = Publr;`.
-fn isCall(node: *Node, name: []const u8, local: ?[]const u8) bool {
+pub fn isCall(node: *Node, name: []const u8, local: ?[]const u8) bool {
     var call = node;
     while (call.type == .TSAsExpression or call.type == .TSNonNullExpression or call.type == .TSSatisfiesExpression or call.type == .ParenthesizedExpression) call = call.expression.?;
     if (call.type != .CallExpression) return false;
@@ -293,7 +293,7 @@ pub fn hoistHandlers(a: Allocator, program: *Node, code: []const u8) Error!?[]co
 
 /// Event attributes on elements whose value is a function written in place, outside any
 /// function nested in the component (a list's row).
-fn collectHandlers(a: Allocator, n: *Node, depth: usize, into: *std.ArrayList(*Node)) Error!void {
+pub fn collectHandlers(a: Allocator, n: *Node, depth: usize, into: *std.ArrayList(*Node)) Error!void {
     if (n.type == .JSXAttribute) {
         const name = n.name_node orelse return;
         const value = n.value_node orelse return;
@@ -350,7 +350,7 @@ fn mentions(n: *Node, names: *const util.StringSet) Error!bool {
     return false;
 }
 
-fn patternNames(pattern: *Node, into: *util.StringSet) Error!void {
+pub fn patternNames(pattern: *Node, into: *util.StringSet) Error!void {
     switch (pattern.type) {
         .Identifier => try into.put(pattern.name, {}),
         .ObjectPattern => for (pattern.properties) |p| try patternNames(if (p.type == .RestElement) p.argument.? else p.value_node.?, into),

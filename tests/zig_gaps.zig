@@ -2476,23 +2476,30 @@ test "a ref a component keeps in its body is its own store's" {
 
 const menu_root =
     \\import { Publr } from "publr-jsx";
-    \\const { context } = Publr;
-    \\export const state = context({ open: false });
-    \\export const toggle = () => { state.open = !state.open; };
-    \\export function Menu({ children }: { children?: JSX.Element }) {
-    \\  return <div class="menu">{children}</div>;
+    \\const { state, context } = Publr;
+    \\export const MenuContext = context<{ open: State<boolean> }>();
+    \\export function Menu({ startOpen = false, children }: { startOpen?: boolean; children?: JSX.Element }) {
+    \\  const open = state(startOpen);
+    \\  const clicks = state(0);
+    \\  const trigger = Publr.ref();
+    \\  let opened = 0;
+    \\  const toggle = () => { open.value = !open.value; clicks.value++; opened++; };
+    \\  Publr.effect(() => { if (open.value) (trigger.current as HTMLElement | null)?.focus(); });
+    \\  return <div class="menu"><MenuContext value={{ open, clicks, toggle, trigger }}>{children}</MenuContext></div>;
     \\}
 ;
 const menu_trigger =
-    \\import { state, toggle } from "./Menu.ptsx";
+    \\import { MenuContext } from "./Menu.ptsx";
     \\export function MenuTrigger({ children }: { children?: JSX.Element }) {
-    \\  return <button aria-expanded={state.open} onClick={toggle}>{children}</button>;
+    \\  const { open, toggle, trigger } = MenuContext.use();
+    \\  return <button ref={trigger} aria-expanded={open.value} onClick={toggle}>{children}</button>;
     \\}
 ;
 const menu_content =
-    \\import { state } from "./Menu.ptsx";
+    \\import { MenuContext } from "./Menu.ptsx";
     \\export function MenuContent({ children }: { children?: JSX.Element }) {
-    \\  return <ul hidden={!state.open}>{children}</ul>;
+    \\  const menu = MenuContext.use();
+    \\  return <ul hidden={!menu.open.value}>{children}</ul>;
     \\}
 ;
 const two_menus =
@@ -2500,11 +2507,11 @@ const two_menus =
     \\import { MenuTrigger } from "./MenuTrigger.ptsx";
     \\import { MenuContent } from "./MenuContent.ptsx";
     \\export function Two() {
-    \\  return <main><Menu><MenuTrigger>A</MenuTrigger><MenuContent><li>a</li></MenuContent></Menu><Menu><MenuTrigger>B</MenuTrigger><MenuContent><li>b</li></MenuContent></Menu></main>;
+    \\  return <main><Menu><MenuTrigger>A</MenuTrigger><MenuContent><li>a</li></MenuContent></Menu><Menu startOpen><MenuTrigger>B</MenuTrigger><MenuContent><li>b</li><Menu><MenuTrigger>C</MenuTrigger></Menu></MenuContent></Menu></main>;
     \\}
 ;
 
-test "a context is one store for each root its component draws; the parts read the nearest root's" {
+test "a context's root keeps a store for each one drawn; the parts read the nearest root's" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2522,15 +2529,112 @@ test "a context is one store for each root its component draws; the parts read t
     const trigger = try program.listing(a, "MenuTrigger");
     const content = try program.listing(a, "MenuContent");
     const stores = try program.storesFile(a);
-    // Each root's element carries a store of its own; the parts name the context's store,
+    // Each root's element carries a store of its own; the parts name the root's store,
     // which the browser finds as the nearest root around them.
     try expectContains(root, "<div data-p-store=\\\"menu\\\"");
     try expectContains(trigger, "menu::open");
     try expectContains(trigger, "data-p-on=\\\"click:toggle\\\"");
     try expectContains(content, "menu::open");
-    try expectContains(stores, "Publr.createContextStore(\"menu\", () => {");
-    try expectContains(stores, "  const state = Publr.reactive({ open: false });");
+    try expectContains(stores, "Publr.createContextStore(\"menu\", ");
+    try expectContains(stores, "const MenuContext = Publr.reactive({ open: undefined, clicks: 0 });");
+    try expectContains(stores, "let opened = 0;");
+    try expectContains(stores, "}, \"MenuContext\");");
     try std.testing.expect(std.mem.indexOf(u8, stores, "createModuleStore(\"menu\"") == null);
+}
+
+const dropdown_root =
+    \\import { Publr } from "publr-jsx";
+    \\const { state, context } = Publr;
+    \\export const DropdownContext = context<{ open: State<boolean> }>();
+    \\export function Dropdown({ children }: { children?: JSX.Element }) {
+    \\  const open = state(false);
+    \\  return <DropdownContext value={{ open }}>{children}</DropdownContext>;
+    \\}
+;
+
+const DropdownSource = struct {
+    fn load(_: *anyopaque, _: std.mem.Allocator, _: []const u8, specifier: []const u8) pjsx.Error!?pjsx.TypeSource {
+        if (!std.mem.eql(u8, specifier, "./Dropdown.ptsx")) return null;
+        return .{
+            .filename = "Dropdown.ptsx",
+            .code = dropdown_root,
+        };
+    }
+};
+
+test "a context's provider with no element of its own draws a box that takes no room; a part's own handler reads the nearest root's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const part =
+        \\import { DropdownContext } from "./Dropdown.ptsx";
+        \\export function DropdownTrigger({ children }: { children?: JSX.Element }) {
+        \\  const { open } = DropdownContext.use();
+        \\  return <button aria-expanded={open.value} onClick={() => { open.value = !open.value; }}>{children}</button>;
+        \\}
+    ;
+    var context: u8 = 0;
+    const resolver: pjsx.TypeResolver = .{
+        .context = &context,
+        .load = DropdownSource.load,
+    };
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, dropdown_root, "Dropdown.ptsx", .{
+        .resolver = resolver,
+    }));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, part, "DropdownTrigger.ptsx", .{
+        .resolver = resolver,
+    }));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    const root = try program.listing(a, "Dropdown");
+    const trigger = try program.listing(a, "DropdownTrigger");
+    const stores = try program.storesFile(a);
+    try expectContains(root, "<div data-p-store=\\\"dropdown\\\" style=\\\"display:contents\\\"");
+    try expectContains(trigger, "aria-expanded:$dropdown::open");
+    try expectContains(trigger, "data-p-on=\\\"click:onClick");
+    try expectContains(stores, "Publr.createContextStore(\"dropdown\", ");
+    // The part's handler runs in a store of its own, reading the nearest root's.
+    try expectContains(stores, "Publr.createLocalStore(\"dropdown-trigger\", ({ above }) => {");
+    try expectContains(stores, "const DropdownContext = above(\"dropdown\");");
+}
+
+test "a context is refused where it cannot work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A value of its own: the root provides it.
+    try std.testing.expectError(error.Pjsx, pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\export const state = Publr.context({ open: false });
+        \\export function Menu({ children }: { children?: JSX.Element }) { return <div>{children}</div>; }
+    , "Menu.ptsx", .{}));
+    // Declared but not provided.
+    try std.testing.expectError(error.Pjsx, pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\export const MenuContext = Publr.context();
+        \\export function Menu({ children }: { children?: JSX.Element }) { return <div>{children}</div>; }
+    , "Menu.ptsx", .{}));
+    // A provided function that reads the props.
+    try std.testing.expectError(error.Pjsx, pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\export const MenuContext = Publr.context();
+        \\export function Menu({ label, children }: { label: string; children?: JSX.Element }) {
+        \\  const say = () => console.log(label);
+        \\  return <MenuContext value={{ say }}><div>{children}</div></MenuContext>;
+        \\}
+    , "Menu.ptsx", .{}));
+    // `use()` away from the top of a component's body.
+    try std.testing.expectError(error.Pjsx, pjsx.compiler.createPjsxModule(a,
+        \\import { MenuContext } from "./Menu.ptsx";
+        \\export function Part() {
+        \\  const read = () => MenuContext.use();
+        \\  return <b onClick={read}>x</b>;
+        \\}
+    , "Part.ptsx", .{}));
 }
 
 test "a component's own store carries the module's constants and helpers its handlers read" {

@@ -1215,213 +1215,31 @@ const Transformer = struct {
 
     // ── Contexts ──────────────────────────────────────────────────────────
     //
-    // A module that exports its state as `Publr.context(...)` keeps it once
-    // for each root its component draws: the parts import that state, the
-    // refs and the actions, and reach the nearest root's. The Zig target
-    // makes a store per rendered root; here the module-level declarations
-    // move into a factory the runtime runs once per root instance, and the
-    // exports the parts import become stand-ins that reach the instance of
-    // the root they render under.
+    // `export const MenuContext = Publr.context<…>()` runs as written: a
+    // provider component with `use()`. It is told its name, so a part drawn
+    // outside every provider is told which one it misses.
 
-    fn unwrapTs(node: *Node) *Node {
-        var current = node;
-        while (true) {
-            const t = current.type;
-            if (t == .ParenthesizedExpression or t == .TSAsExpression or t == .TSNonNullExpression or t == .TSSatisfiesExpression) {
-                current = current.expression orelse return current;
-            } else return current;
-        }
-    }
-
-    fn isPublrCall(node: *Node, name: Str) bool {
-        const call = unwrapTs(node);
-        if (call.type != .CallExpression) return false;
-        const callee = call.callee orelse return false;
-        if (callee.type != .MemberExpression or callee.computed) return false;
-        return (callee.object orelse return false).isIdentifier("Publr") and (callee.property orelse return false).isIdentifier(name);
-    }
-
-    fn containsPublrCall(node: *Node, name: Str) bool {
-        const Ctx = struct {
-            name: Str,
-            found: *bool,
-            fn visit(self: @This(), candidate: *Node) anyerror!void {
-                if (isPublrCall(candidate, self.name)) self.found.* = true;
-            }
-        };
-        var found = false;
-        ast.walk(node, Ctx{
-            .name = name,
-            .found = &found,
-        }, Ctx.visit) catch return false;
-        return found;
-    }
-
-    fn fileStem(filename: Str) Str {
-        const base = if (std.mem.lastIndexOfScalar(u8, filename, '/')) |i| filename[i + 1 ..] else filename;
-        return if (std.mem.indexOfScalar(u8, base, '.')) |i| base[0..i] else base;
-    }
-
-    fn isComponentName(name: Str) bool {
-        return name.len > 0 and name[0] >= 'A' and name[0] <= 'Z';
-    }
-
-    /// The family factory and the forwarded exports, appended to the module;
-    /// the carried statements are removed and the root component starts by
-    /// creating its instance. Null when the module declares no family.
-    fn lowerFamily(self: *Transformer, options: Options) Error!?Str {
-        const context_local = @import("body_state.zig").destructured(self.program, "context");
-        var context_call: ?*Node = null;
-        for (self.program.statements) |statement| {
-            if (statement.type != .ExportNamedDeclaration) continue;
-            const declaration = statement.declaration orelse continue;
-            if (declaration.type != .VariableDeclaration) continue;
-            for (declaration.declarations) |item| {
-                if (item.id == null or item.init == null) continue;
-                const init = unwrapTs(item.init.?);
-                if (isPublrCall(init, "context")) context_call = init;
-                if (context_local) |local| if (init.type == .CallExpression and init.callee.?.isIdentifier(local)) {
-                    context_call = init;
-                };
-            }
-        }
-        const context = context_call orelse return null;
-
-        const stem = fileStem(options.filename orelse "");
-        var root_fn: ?*Node = null;
-        var first_component: ?*Node = null;
-        for (self.program.statements) |statement| {
-            if (statement.type != .ExportNamedDeclaration) continue;
-            const declaration = statement.declaration orelse continue;
-            if (declaration.type != .FunctionDeclaration or declaration.id == null) continue;
-            const name = declaration.id.?.name;
-            if (util.eql(name, stem)) root_fn = declaration;
-            if (first_component == null and isComponentName(name)) first_component = declaration;
-        }
-        const root = root_fn orelse first_component orelse return null;
-        const root_name = root.id.?.name;
-        const family = try self.f("{s}Family", .{self.runtime_name});
-        try self.used.put("family", {});
-
-        var body: std.ArrayList(u8) = .empty;
-        var names: StrList = .empty;
-        var lets = util.StringSet.init(self.a);
-        var forwards: std.ArrayList(u8) = .empty;
-        var forwarded = util.StringSet.init(self.a);
-        for (self.program.statements) |statement| {
-            const exported = statement.type == .ExportNamedDeclaration;
-            const declaration = (if (exported) statement.declaration else statement) orelse continue;
-            var carried = false;
-            var action = false;
-            if (declaration.type == .VariableDeclaration) {
-                if (exported) {
-                    var all_functions = declaration.declarations.len > 0;
-                    for (declaration.declarations) |item| {
-                        const init = if (item.init) |i| unwrapTs(i) else null;
-                        if (init == null or !init.?.isFunction()) all_functions = false;
-                        if (init != null and (init.? == context or isPublrCall(init.?, "reactive") or containsPublrCall(init.?, "ref"))) carried = true;
-                    }
-                    if (all_functions) {
-                        carried = true;
-                        action = true;
-                    }
-                } else {
-                    // A shared store stays with the module: made once, not again for each root;
-                    // so do the names taken from Publr (`const { context } = Publr;`).
-                    for (declaration.declarations) |item| {
-                        if (item.init != null and unwrapTs(item.init.?).isIdentifier("Publr")) continue;
-                        if (item.init == null or !isPublrCall(item.init.?, "createStore")) carried = true;
-                    }
-                }
-                if (carried) for (declaration.declarations) |item| {
-                    const id = item.id.?;
-                    if (id.type != .Identifier) return errAt("a family module's declarations need identifier names", id);
-                    try names.append(self.a, id.name);
-                    if (declaration.kind == .let) try lets.put(id.name, {});
-                    if (exported) {
-                        try forwarded.put(id.name, {});
-                        try forwards.appendSlice(self.a, try self.f("export const {s} = {s}.{s}({s});\n", .{ id.name, family, if (action) "action" else "field", try self.json(id.name) }));
-                    }
-                };
-            } else if (declaration.type == .FunctionDeclaration and declaration.id != null) {
-                const name = declaration.id.?.name;
-                if (declaration == root or isComponentName(name)) continue;
-                carried = true;
-                try names.append(self.a, name);
-                if (exported) {
-                    try forwarded.put(name, {});
-                    try forwards.appendSlice(self.a, try self.f("export const {s} = {s}.action({s});\n", .{ name, family, try self.json(name) }));
-                }
-            } else if (declaration.type == .ExpressionStatement and declaration.expression != null and isPublrCall(declaration.expression.?, "effect")) {
-                carried = true;
-            }
-            if (!carried) continue;
-            try self.remove_ranges.append(self.a, .{ statement.start, statement.end });
-            var text = try self.textFor(declaration);
-            // The context's state is a reactive object of each root instance.
-            if (context.start >= declaration.start and context.end <= declaration.end) {
-                const callee = self.src(context.callee.?.start, context.callee.?.end);
-                const call = try util.concat(self.a, &.{ callee, "(" });
-                if (std.mem.indexOf(u8, text, call)) |from|
-                    text = try util.concat(self.a, &.{ text[0..from], "Publr.reactive(", text[from + call.len ..] });
-            }
-            try body.appendSlice(self.a, "  ");
-            try body.appendSlice(self.a, text);
-            if (text.len > 0 and text[text.len - 1] != ';' and text[text.len - 1] != '}') try body.appendSlice(self.a, ";");
-            try body.appendSlice(self.a, "\n");
-        }
-
-        // The root component creates its instance before its props are read
-        // (a children getter builds the parts), and its body reaches the
-        // carried locals that have no forwarded export. Every other component
-        // in the module reaches the ones it reads from the instance it renders
-        // under, the root's above it, never a second one.
-        if (root.body == null) return errAt("a family root needs a function body", root);
+    fn nameContexts(self: *Transformer) Error!void {
+        const body_state = @import("body_state.zig");
+        const local = body_state.destructured(self.program, "context");
         for (self.program.statements) |statement| {
             const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
-            if (declaration.type != .FunctionDeclaration or declaration.id == null) continue;
-            if (declaration != root and !isComponentName(declaration.id.?.name)) continue;
-            const fn_body = declaration.body orelse continue;
-            var taken = util.StringSet.init(self.a);
-            for (declaration.params) |param| try collectPatternNames(param, &taken);
-            for (fn_body.statements) |st| try collectStatementDecls(st, &taken);
-            var private_locals: StrList = .empty;
-            for (names.items) |name| {
-                if (taken.has(name) or forwarded.has(name)) continue;
-                if (declaration != root) {
-                    var one = util.StringSet.init(self.a);
-                    try one.put(name, {});
-                    if (!try mentionsAny(self.a, fn_body, &one)) continue;
-                }
-                try private_locals.append(self.a, name);
-            }
-            if (private_locals.items.len > 0)
+            if (declaration.type != .VariableDeclaration) continue;
+            for (declaration.declarations) |item| {
+                const init = item.init orelse continue;
+                if (!body_state.isCall(init, "context", local)) continue;
+                var call = init;
+                while (call.type != .CallExpression) call = call.expression.?;
+                const id = item.id orelse continue;
+                if (id.type != .Identifier) continue;
+                if (call.arguments.len > 0) return errAt("`Publr.context()` takes no value: the root provides it, `<MenuContext value={{ … }}>`, from what it keeps in its body", call);
                 try self.ident_edits.append(self.a, .{
-                    .start = fn_body.start + 1,
-                    .end = fn_body.start + 1,
-                    .text = try self.f("\n  const {{ {s} }} = {s}.current();", .{ try util.join(self.a, private_locals.items, ", "), family }),
-                });
-        }
-        for (self.program.statements) |statement| {
-            if (statement.type == .ExportNamedDeclaration and statement.declaration == root) {
-                try self.ident_edits.append(self.a, .{
-                    .start = statement.start,
-                    .end = root.id.?.end,
-                    .text = try self.f("export const {s} = {s}.root(function {s}", .{ root_name, family, root_name }),
-                });
-                try self.ident_edits.append(self.a, .{
-                    .start = root.end,
-                    .end = root.end,
-                    .text = ");",
+                    .start = call.end - 1,
+                    .end = call.end - 1,
+                    .text = try self.json(id.name),
                 });
             }
         }
-
-        // A carried `let` is read through the instance as it is now, so a part
-        // sees what an action last assigned, as it would at module level.
-        var members: StrList = .empty;
-        for (names.items) |name| try members.append(self.a, if (lets.has(name)) try self.f("get {s}() {{ return {s}; }}, set {s}($$v) {{ {s} = $$v; }}", .{ name, name, name, name }) else name);
-        return try self.f("const {s} = {s}.family({s}, () => {{\n{s}  return {{ {s} }};\n}});\n{s}", .{ family, self.runtime_name, try self.json(root_name), body.items, try util.join(self.a, members.items, ", "), forwards.items });
     }
 
     fn run(self: *Transformer, options: Options) Error!Result {
@@ -1430,7 +1248,7 @@ const Transformer = struct {
 
         var roots: NodeList = .empty;
         try self.findRoots(self.program, &roots);
-        const family_tail = try self.lowerFamily(options);
+        try self.nameContexts();
         std.mem.sort(Edit, self.ident_edits.items, {}, lessEdit);
 
         var overwrites: std.ArrayList(Edit) = .empty;
@@ -1467,9 +1285,6 @@ const Transformer = struct {
         try out.appendSlice(self.a, self.src(pos, @intCast(self.source.len)));
 
         var code: Str = try out.toOwnedSlice(self.a);
-        // The context's block leads the module: imports hoist above it, and the
-        // root const that wraps the component needs it at evaluation.
-        if (family_tail) |tail| code = try util.concat(self.a, &.{ tail, code });
         if (!options.bare and self.used.count() > 0) {
             const import_line = try self.f("import * as {s} from {s};\n", .{ self.runtime_name, try self.json(options.runtime_import orelse "publr/dom") });
             code = try util.concat(self.a, &.{ import_line, code });
@@ -2144,42 +1959,33 @@ test "shared state reads and actions compile in JSX without a local family" {
     try expectContains(code, "depth");
 }
 
-test "a context's module state is made once per root instance; the parts reach the nearest root's" {
+test "a context runs as written in the browser, told its name; a value of its own is refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const source = try util.replaceAll(a, family_root_source, "Publr.reactive({", "Publr.context({");
-    const root = try transformTest(a, source, "Disclosure.ptsx");
-    try expectContains(root, "const $$domFamily = $$dom.family(\"Disclosure\", () => {");
-    try expectContains(root, "  const state = Publr.reactive({");
-    try expectContains(root, "  const toggle = (event) => {");
-    try expectContains(root, "  return { state, toggle };");
-    try expectContains(root, "export const state = $$domFamily.field(\"state\");");
-    try expectContains(root, "export const toggle = $$domFamily.action(\"toggle\");");
-    try expectContains(root, "export const Disclosure = $$domFamily.root(function Disclosure({ startOpen = false, children }) {\n  state.open = startOpen");
-    try expectNotContains(root, "Publr.context");
-    const part = try transformTest(a, family_part_source, "DisclosureButton.ptsx");
-    try expectContains(part, "import { state, toggle } from \"./Disclosure.js\";");
-    try expectNotContains(part, "family(");
-}
-
-test "a context taken from Publr by name is lowered the same way" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const code = try transformTest(arena.allocator(),
+    const root = try transformTest(a,
         \\import { Publr } from "publr-jsx";
-        \\const { context } = Publr;
-        \\export const menu = context({ open: false });
-        \\export const trigger = Publr.ref();
-        \\let opened = 0;
-        \\export const toggle = () => { menu.open = !menu.open; opened++; };
-        \\Publr.effect(() => { void menu.open; });
-        \\export function Menu({ children }) { return <div>{children}</div>; }
+        \\const { state, context } = Publr;
+        \\export const MenuContext = context<{ open: State<boolean> }>();
+        \\export function Menu({ children }) {
+        \\  const open = state(false);
+        \\  return <MenuContext value={{ open }}>{children}</MenuContext>;
+        \\}
     , "Menu.ptsx");
-    try expectContains(code, "$$dom.family(\"Menu\", () => {\n  const menu = Publr.reactive({ open: false });");
-    try expectContains(code, "  let opened = 0;");
-    try expectContains(code, "  Publr.effect(() => {");
-    try expectContains(code, "export const menu = $$domFamily.field(\"menu\");");
-    try expectContains(code, "export const trigger = $$domFamily.field(\"trigger\");");
-    try expectContains(code, "export const Menu = $$domFamily.root(function Menu(");
+    try expectContains(root, "export const MenuContext = context(\"MenuContext\");");
+    try expectContains(root, "$$dom.component(MenuContext, {");
+    try expectContains(root, "get value() {");
+    const part = try transformTest(a,
+        \\import { MenuContext } from "./Menu.ptsx";
+        \\export function MenuTrigger({ children }) {
+        \\  const { open } = MenuContext.use();
+        \\  return <button onClick={() => { open.value = !open.value; }}>{children}</button>;
+        \\}
+    , "MenuTrigger.ptsx");
+    try expectContains(part, "const { open } = MenuContext.use();");
+    try testing.expectError(error.Pjsx, transformTest(a,
+        \\import { Publr } from "publr-jsx";
+        \\export const state = Publr.context({ open: false });
+        \\export function Menu({ children }) { return <div>{children}</div>; }
+    , "Menu.ptsx"));
 }
