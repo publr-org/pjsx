@@ -2248,3 +2248,77 @@ test "closed gap: two lists of one imported item type declare its nested types o
     }
     try std.testing.expect(declared.contains("CopiesItem"));
 }
+
+const update_family =
+    \\import { Publr } from "publr-jsx";
+    \\export const state = Publr.reactive({ runs: "" });
+    \\export function Update({ children }: { children?: JSX.Element }) { return <section><p>{state.runs}</p>{children}</section>; }
+;
+
+test "a family's state read beside its root, outside its island, is refused" {
+    // Cloud's project Details: `import { ProjectUpdate, state as update }`, `{update.runs}`
+    // beside `<ProjectUpdate />`. The browser's binding looked for the family's store among
+    // the read's ancestors and found none, so `({ update }) => update.runs` threw.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const message = "`update.runs` reads the state of Update \\(imported as `update`\\) outside its island: this module draws `<Update>`";
+    // In a compiled expression, in a plain path, in a guard, in a row and through a binding.
+    for ([_][]const u8{
+        "<dd>{update.runs !== \"\" ? update.runs : \"-\"}</dd>",
+        "<dd>{update.runs}</dd>",
+        "{update.runs !== \"\" && <dd>On it</dd>}",
+        "<ul>{state.names.map((name) => <li>{name} {update.runs}</li>)}</ul>",
+        "<dd title={runs}>Release</dd>",
+    }) |read| {
+        const detail = try std.fmt.allocPrint(a,
+            \\import {{ Publr }} from "publr-jsx";
+            \\import {{ Update, state as update }} from "./Update.ptsx";
+            \\export const state = Publr.reactive({{ names: [] as string[] }});
+            \\export function Detail() {{
+            \\  const runs = update.runs;
+            \\  return <div>{s}<Update /></div>;
+            \\}}
+        , .{read});
+        try rejectsSet(a, "Detail", &.{
+            .{ "Update.ptsx", update_family },
+            .{ "Detail.ptsx", detail },
+        }, message);
+    }
+}
+
+test "a family's state read inside its root's children or in a part drawn there lowers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Between `<Update>` and `</Update>` is the family's island.
+    const inside = compile(a, &.{
+        .{ "Update.ptsx", update_family },
+        .{
+            "Detail.ptsx",
+            \\import { Publr } from "publr-jsx";
+            \\import { Update, state as update } from "./Update.ptsx";
+            \\export const state = Publr.reactive({ name: "" });
+            \\export const forget = () => { update.runs = ""; };
+            \\export function Detail() {
+            \\  return <div><h1>{state.name}</h1><button onClick={forget}>Forget</button><Update><dd>{update.runs !== "" ? update.runs : "-"}</dd></Update></div>;
+            \\}
+        },
+    }, "Detail") catch |failure| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return failure;
+    };
+    try expectContains(inside, "// slot e_Detail_1: ({ update }) => ((update.runs !== \"\") ? update.runs : \"-\")");
+    // A part that does not draw the root may be drawn inside it: only its callers know.
+    _ = compile(a, &.{
+        .{ "Update.ptsx", update_family },
+        .{
+            "Runs.ptsx",
+            \\import { state as update } from "./Update.ptsx";
+            \\export function Runs() { return <dd>{update.runs}</dd>; }
+        },
+    }, "Runs") catch |failure| {
+        std.debug.print("\npjsx diagnostic: {s}\n", .{pjsx.lastError()});
+        return failure;
+    };
+}
