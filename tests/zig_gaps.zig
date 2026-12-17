@@ -2473,3 +2473,89 @@ test "a ref a component keeps in its body is its own store's" {
     try expectContains(stores, "const hidden = Publr.ref();");
     try expectContains(stores, "\"hidden\": hidden");
 }
+
+const menu_root =
+    \\import { Publr } from "publr-jsx";
+    \\const { context } = Publr;
+    \\export const state = context({ open: false });
+    \\export const toggle = () => { state.open = !state.open; };
+    \\export function Menu({ children }: { children?: JSX.Element }) {
+    \\  return <div class="menu">{children}</div>;
+    \\}
+;
+const menu_trigger =
+    \\import { state, toggle } from "./Menu.ptsx";
+    \\export function MenuTrigger({ children }: { children?: JSX.Element }) {
+    \\  return <button aria-expanded={state.open} onClick={toggle}>{children}</button>;
+    \\}
+;
+const menu_content =
+    \\import { state } from "./Menu.ptsx";
+    \\export function MenuContent({ children }: { children?: JSX.Element }) {
+    \\  return <ul hidden={!state.open}>{children}</ul>;
+    \\}
+;
+const two_menus =
+    \\import { Menu } from "./Menu.ptsx";
+    \\import { MenuTrigger } from "./MenuTrigger.ptsx";
+    \\import { MenuContent } from "./MenuContent.ptsx";
+    \\export function Two() {
+    \\  return <main><Menu><MenuTrigger>A</MenuTrigger><MenuContent><li>a</li></MenuContent></Menu><Menu><MenuTrigger>B</MenuTrigger><MenuContent><li>b</li></MenuContent></Menu></main>;
+    \\}
+;
+
+test "a context is one store for each root its component draws; the parts read the nearest root's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, menu_root, "Menu.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, menu_trigger, "MenuTrigger.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, menu_content, "MenuContent.ptsx", .{}));
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, two_menus, "Two.ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    program.request = pjsx.targets.zig.requestFields(struct {
+        path: []const u8,
+    });
+    program.expressions_field = "publr_expressions";
+    const root = try program.listing(a, "Menu");
+    const trigger = try program.listing(a, "MenuTrigger");
+    const content = try program.listing(a, "MenuContent");
+    const stores = try program.storesFile(a);
+    // Each root's element carries a store of its own; the parts name the context's store,
+    // which the browser finds as the nearest root around them.
+    try expectContains(root, "<div data-p-store=\\\"menu\\\"");
+    try expectContains(trigger, "menu::open");
+    try expectContains(trigger, "data-p-on=\\\"click:toggle\\\"");
+    try expectContains(content, "menu::open");
+    try expectContains(stores, "Publr.createContextStore(\"menu\", () => {");
+    try expectContains(stores, "  const state = Publr.reactive({ open: false });");
+    try std.testing.expect(std.mem.indexOf(u8, stores, "createModuleStore(\"menu\"") == null);
+}
+
+test "a component's own store carries the module's constants and helpers its handlers read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\import { Publr } from "publr-jsx";
+        \\const navigation = Publr.stores.navigation;
+        \\const shared = Publr.createStore("pane", () => ({ state: { on: false } }));
+        \\const PREFIX = "#";
+        \\function label(id: number) { return PREFIX + id; }
+        \\export function Picker() {
+        \\  const picked = Publr.state("");
+        \\  const pick = () => { navigation.pickMedia({ label: label(1) }); picked.value = "x"; };
+        \\  return <button onClick={pick}>{picked.value}</button>;
+        \\}
+    ;
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a, source, "Picker.ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "const navigation = Publr.stores.navigation;");
+    try expectContains(stores, "const PREFIX = \"#\";");
+    try expectContains(stores, "function label(id) { return PREFIX + id; }");
+    // The shared store is made once, as the module loads, never again in the factory.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stores, "createStore(\"pane\""));
+}

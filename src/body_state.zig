@@ -206,12 +206,13 @@ fn isWord(c: u8) bool {
 /// with arguments (`() => remove(id)`), stay as they are. Null when none moves.
 pub fn hoistHandlers(a: Allocator, program: *Node, code: []const u8) Error!?[]const u8 {
     const reactive_local = destructured(program, "reactive");
+    const context_local = destructured(program, "context");
     var module_store = false;
     for (program.statements) |statement| {
         const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
         if (declaration.type != .VariableDeclaration) continue;
         for (declaration.declarations) |d| if (d.init) |init| {
-            if (isCall(init, "reactive", reactive_local)) module_store = true;
+            if (isCall(init, "reactive", reactive_local) or isCall(init, "context", context_local)) module_store = true;
         };
     }
 

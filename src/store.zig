@@ -734,12 +734,16 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
         const end = seed.value.end - state_start;
         state = try util.concat(a, &.{ state[0..start], if (fallback == .undefined) "undefined" else try fallback.toJson(a), state[end..] });
     }
-    // `reactive(…)` taken from Publr (`const { reactive } = Publr;`) is `Publr.reactive` here.
+    // `reactive(…)` taken from Publr (`const { reactive } = Publr;`) is `Publr.reactive` here,
+    // as is a context's `Publr.context(…)`.
     for (reactive.state_statement.declarations) |declaration| {
         const init = unwrap(declaration.init orelse continue);
-        if (init.type != .CallExpression or init.callee.?.type != .Identifier) continue;
+        if (init.type != .CallExpression) continue;
         if (init.arguments.len == 0 or unwrap(init.arguments[0]) != reactive.initial_state) continue;
         const callee = init.callee.?;
+        // A context's state (`Publr.context(…)`) is a reactive object of its root's store.
+        const named_context = callee.type == .MemberExpression and !callee.computed and callee.property.?.isIdentifier("context");
+        if (callee.type != .Identifier and !named_context) continue;
         state = try util.concat(a, &.{ state[0 .. callee.start - state_start], "Publr.reactive", state[callee.end - state_start ..] });
     }
     // The module's locals keep their place around the state: a constant the state's
@@ -765,8 +769,11 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
     for (reactive.refs) |ref| try ref_parts.append(a, try fmt(a, "{s}: {s}", .{ try jsonString(a, ref.name), ref.access }));
     const refs = try util.join(a, ref_parts.items, ",\n      ");
 
-    // State a module imports from another module is that module's one store on the page.
+    // State a module imports from another module is that module's one store on the page; a
+    // context's is the one of the nearest root around this island.
     var family_reads: StringList = .empty;
+    var reads_above = false;
+    var reads_module = false;
     for (parsed.program.statements) |statement| {
         if (statement.type != .ImportDeclaration or statement.import_kind == .type) continue;
         const source = statement.source.?.stringValue() orelse continue;
@@ -774,23 +781,29 @@ pub fn lowerParsedStoreRegistration(allocator: Allocator, parsed_ptr: *const ana
         for (statement.specifiers) |specifier| {
             if (specifier.type != .ImportSpecifier or specifier.import_kind == .type) continue;
             const imported = specifier.imported orelse continue;
-            if (!util.eql(imported.name, try analyze.moduleStateName(a, parsed_ptr, source))) continue;
+            const module_state = try analyze.moduleState(a, parsed_ptr, source);
+            if (!util.eql(imported.name, module_state.name)) continue;
             const local = specifier.local.?.name;
             if (std.mem.indexOf(u8, state, local) == null and std.mem.indexOf(u8, locals, local) == null) continue;
             const base = std.fs.path.basename(source);
             const stem = base[0 .. std.mem.indexOfScalar(u8, base, '.') orelse base.len];
-            try family_reads.append(a, try fmt(a, "const {s} = moduleState({s});", .{ local, try jsonString(a, try util.kebabCase(a, stem)) }));
+            const read_store = module_state.store orelse try util.kebabCase(a, stem);
+            if (module_state.context) reads_above = true else reads_module = true;
+            try family_reads.append(a, try fmt(a, "const {s} = {s}({s});", .{ local, if (module_state.context) "above" else "moduleState", try jsonString(a, read_store) }));
         }
     }
 
     // State at a module's top level is one object on the page, shared by every instance and
     // every module that imports it, as in JavaScript; state in a component's body is the
     // instance's own.
-    const register = if (parsed.component.reactive == null) "Publr.createModuleStore" else "Publr.createLocalStore";
+    // A context's (`Publr.context`) is one for each root the module's component draws.
+    const is_context = parsed.component.reactive == null and parsed.family != null and parsed.family.?.context;
+    const register = if (is_context) "Publr.createContextStore" else if (parsed.component.reactive == null) "Publr.createModuleStore" else "Publr.createLocalStore";
     const store_name = try jsonString(a, reactive.wire_name);
     var code: std.ArrayList(u8) = .empty;
     if (family_reads.items.len > 0) {
-        try code.appendSlice(a, try fmt(a, "{s}({s}, ({{ moduleState{s} }}) => {{\n", .{ register, store_name, if (browser_props.len > 0) ", props" else "" }));
+        const readers = if (reads_above and reads_module) "above, moduleState" else if (reads_above) "above" else "moduleState";
+        try code.appendSlice(a, try fmt(a, "{s}({s}, ({{ {s}{s} }}) => {{\n", .{ register, store_name, readers, if (browser_props.len > 0) ", props" else "" }));
         try code.appendSlice(a, try fmt(a, "  {s}\n", .{try util.join(a, family_reads.items, "\n  ")}));
     } else {
         if (browser_props.len > 0) {

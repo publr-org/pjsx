@@ -183,6 +183,9 @@ pub const FamilyBinding = struct {
     actions: []const []const u8,
     refs: []const RefBinding,
     seed_assignments: []const SeedAssignment,
+    /// Declared with `Publr.context(…)`: one store for each root the module's component
+    /// draws, which the parts drawn inside that root read; else one store on the page.
+    context: bool = false,
 };
 
 /// Family bindings this module imports from another part's file.
@@ -1192,6 +1195,63 @@ fn keepReadConstants(allocator: Allocator, statements: []*Node, state_statement:
     std.mem.sort(*Node, kept.items, {}, Order.before);
 }
 
+/// The module's top-level constants and helper functions the kept statements read,
+/// themselves or through one another, before them in source order. A shared store, the
+/// module's state and components stay where they are.
+fn keepModuleReads(allocator: Allocator, program: *Node, fn_node: *Node, kept_in: []*Node) Error![]*Node {
+    const Reads = struct {
+        fn any(names: []const []const u8, candidate: *Node) bool {
+            for (names) |name| if (candidate.isIdentifier(name)) return true;
+            return false;
+        }
+    };
+    var kept: std.ArrayList(*Node) = .empty;
+    try kept.appendSlice(allocator, kept_in);
+    var added = false;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (program.statements) |statement| {
+            const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
+            if (declaration == fn_node) continue;
+            if (std.mem.indexOfScalar(*Node, kept.items, declaration) != null) continue;
+            var names: std.ArrayList([]const u8) = .empty;
+            if (declaration.type == .VariableDeclaration) {
+                var shared = false;
+                for (declaration.declarations) |item| {
+                    const id = item.id orelse continue;
+                    if (item.init) |init| {
+                        const value = unwrap(init);
+                        if (isPublrCall(value, "createStore") or isPublrCall(value, "reactive") or isPublrCall(value, "context") or value.isIdentifier("Publr")) shared = true;
+                    }
+                    if (id.type == .Identifier) try names.append(allocator, id.name);
+                }
+                if (shared) continue;
+            } else if (declaration.type == .FunctionDeclaration and declaration.id != null) {
+                const name = declaration.id.?.name;
+                if (name.len == 0 or std.ascii.isUpper(name[0])) continue;
+                try names.append(allocator, name);
+            } else continue;
+            if (names.items.len == 0) continue;
+            const read = for (kept.items) |statement_kept| {
+                if (ast.contains(statement_kept, @as([]const []const u8, names.items), Reads.any)) break true;
+            } else false;
+            if (!read) continue;
+            try kept.append(allocator, declaration);
+            changed = true;
+            added = true;
+        }
+    }
+    if (!added) return kept_in;
+    const Order = struct {
+        fn before(_: void, left: *Node, right: *Node) bool {
+            return left.start < right.start;
+        }
+    };
+    std.mem.sort(*Node, kept.items, {}, Order.before);
+    return kept.toOwnedSlice(allocator);
+}
+
 /// `name(...)` or `Publr.name(...)`
 pub fn isPublrCall(node: ?*Node, call_name: []const u8) bool {
     const n = node orelse return false;
@@ -1206,6 +1266,7 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
     var state_name: ?[]const u8 = null;
     var initial_state: ?*Node = null;
     var state_statement: ?*Node = null;
+    var context = false;
     var actions = util.StringSet.init(allocator);
     var module_statements: std.ArrayList(*Node) = .empty;
     var refs = OrderedMap(RefBinding).init(allocator);
@@ -1224,13 +1285,15 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
                     carries = true;
                     continue;
                 });
-                if (isPublrCall(init, "reactive")) {
-                    // State at the module's top level, under any name: one object on the page.
-                    if (state_name != null) return err.failMsg("pjsx: a module may declare one `Publr.reactive` at its top level");
+                if (isPublrCall(init, "reactive") or isPublrCall(init, "context")) {
+                    // State at the module's top level, under any name: one object on the page;
+                    // a context's is one for each root the module's component draws.
+                    if (state_name != null) return err.failMsg("pjsx: a module may declare one `Publr.reactive` or `Publr.context` at its top level");
                     const input = if (init.arguments.len > 0) init.arguments[0] else null;
                     if (input == null or unwrap(input.?).type != .ObjectExpression) {
-                        return err.failMsg("pjsx: reactive() needs a statically analyzable object");
+                        return err.failMsg(if (isPublrCall(init, "context")) "pjsx: context() needs a statically analyzable object" else "pjsx: reactive() needs a statically analyzable object");
                     }
+                    context = isPublrCall(init, "context");
                     state_name = id.name;
                     initial_state = unwrap(input.?);
                     state_statement = declaration;
@@ -1329,6 +1392,7 @@ fn familyBinding(allocator: Allocator, program: *Node, fn_node: *Node, component
         .actions = action_list,
         .refs = try sortedRefs(allocator, &refs),
         .seed_assignments = try seeds.toOwnedSlice(allocator),
+        .context = context,
     };
 }
 
@@ -1426,7 +1490,10 @@ pub fn parsePjsx(allocator: Allocator, source: []const u8, filename: []const u8,
         return err.fail("pjsx: {s} must export exactly one JSX component (found {d})", .{ filename, components.items.len });
     }
 
-    const component = components.items[0];
+    var component = components.items[0];
+    // A store of the component's own runs its handlers and effects with what they read at
+    // the module's top level too (`const navigation = Publr.stores.navigation`).
+    if (component.reactive) |*own| own.local_statements = try keepModuleReads(allocator, program, component.fn_node, own.local_statements);
     const schema_name = try util.concat(allocator, &.{ try util.lowerFirst(allocator, component.name), "Props" });
     const inferred = if (schemas.has(schema_name)) null else try @import("types.zig").infer(allocator, program, code, filename, component.fn_node, resolver);
     const schema = if (inferred) |result| result.schema else schemas.get(schema_name).?;
@@ -1861,20 +1928,49 @@ fn parseNamed(allocator: Allocator, code: []const u8, filename: []const u8) Erro
 /// (`export const counter = Publr.reactive(…)`): read through the module's resolver, else
 /// `state`.
 pub fn moduleStateName(allocator: Allocator, parsed: *const ParsedModule, specifier: []const u8) Error![]const u8 {
-    const resolver = parsed.resolver orelse return "state";
-    const loaded = (try resolver.load(resolver.context, allocator, parsed.filename, specifier)) orelse return "state";
+    return (try moduleState(allocator, parsed, specifier)).name;
+}
+
+/// The state at the top level of the module `specifier` imports: its name and whether it is
+/// a context (`Publr.context(…)`, one per root) rather than one object on the page.
+pub const ModuleState = struct {
+    name: []const u8,
+    context: bool = false,
+    /// The module's store name (its component's, in kebab case), when the module was read.
+    store: ?[]const u8 = null,
+};
+
+pub fn moduleState(allocator: Allocator, parsed: *const ParsedModule, specifier: []const u8) Error!ModuleState {
+    const resolver = parsed.resolver orelse return .{ .name = "state" };
+    const loaded = (try resolver.load(resolver.context, allocator, parsed.filename, specifier)) orelse return .{ .name = "state" };
     const canonical = try canonicalize_mod.canonicalize(allocator, loaded.code);
     const program = parser.parse(allocator, canonical.code, loaded.filename) catch |e| switch (e) {
         error.OutOfMemory => return e,
-        error.Pjsx => return "state",
+        error.Pjsx => return .{ .name = "state" },
     };
+    var store_name: ?[]const u8 = null;
+    for (program.statements) |statement| {
+        if (statement.type != .ExportNamedDeclaration) continue;
+        const declaration = statement.declaration orelse continue;
+        if (declaration.type != .FunctionDeclaration) continue;
+        const id = declaration.id orelse continue;
+        if (id.name.len > 0 and std.ascii.isUpper(id.name[0])) {
+            store_name = try util.kebabCase(allocator, id.name);
+            break;
+        }
+    }
     for (program.statements) |statement| {
         const declaration = (if (statement.type == .ExportNamedDeclaration) statement.declaration else statement) orelse continue;
         if (declaration.type != .VariableDeclaration) continue;
         for (declaration.declarations) |item| {
             const init = unwrap(item.init orelse continue);
-            if (item.id.?.type == .Identifier and isPublrCall(init, "reactive")) return item.id.?.name;
+            if (item.id.?.type != .Identifier) continue;
+            if (isPublrCall(init, "reactive") or isPublrCall(init, "context")) return .{
+                .name = item.id.?.name,
+                .context = isPublrCall(init, "context"),
+                .store = store_name,
+            };
         }
     }
-    return "state";
+    return .{ .name = "state" };
 }
