@@ -2451,3 +2451,25 @@ test "a component's own value is read and written as `.value`, and kept with Pub
     try expectContains(code, "data-p-store=\\\"two\\\"");
     try expectContains(code, "data-p-bind=\\\"aria-expanded:$open\\\"");
 }
+
+test "a ref a component keeps in its body is its own store's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var irs: std.ArrayList(*const pjsx.compiler.ModuleIR) = .empty;
+    try irs.append(a, try pjsx.compiler.createPjsxModule(a,
+        \\import { Publr } from "publr-jsx";
+        \\export function Copy({ text }: { text: string }) {
+        \\  const copied = Publr.state(false);
+        \\  const hidden = Publr.ref();
+        \\  const copy = () => { copied.value = (hidden.current as HTMLElement | null) !== null && text !== ""; };
+        \\  return <span><button onClick={copy}>{copied.value ? "Copied" : "Copy"}</button><span ref={hidden}>{text}</span></span>;
+        \\}
+    , "Copy.ptsx", .{}));
+    var program = try pjsx.targets.zig.Program.init(a, irs.items);
+    const code = try program.listing(a, "Copy");
+    try expectContains(code, "data-p-ref=\\\"hidden\\\"");
+    const stores = try program.storesFile(a);
+    try expectContains(stores, "const hidden = Publr.ref();");
+    try expectContains(stores, "\"hidden\": hidden");
+}

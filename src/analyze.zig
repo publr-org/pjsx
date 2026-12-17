@@ -1097,7 +1097,7 @@ fn reactiveBinding(allocator: Allocator, fn_node: *Node, root: *Node, component_
                         refs: *OrderedMap(RefBinding),
                         contains_ref: *bool,
                         fn visit(self: @This(), candidate: *Node) anyerror!void {
-                            if (candidate.type != .CallExpression or !candidate.callee.?.isIdentifier("ref")) return;
+                            if (!isPublrCall(candidate, "ref")) return;
                             const decl_id = self.declaration.id.?;
                             const top_level_name: ?[]const u8 = if (decl_id.type == .Identifier and candidate == unwrap(self.declaration.init.?)) decl_id.name else null;
                             const name = candidate.pjsx_ref_name orelse top_level_name;

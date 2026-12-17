@@ -654,11 +654,6 @@ fn adapt_module(arena: std.mem.Allocator, ir: *const compiler.ModuleIR) Error!Mo
     var wire: ?Module.Wire = null;
 
     if (component.reactive) |reactive| {
-        if (reactive.refs.len != 0) {
-            // Component-local refs need SSR-side ref plumbing nothing uses
-            // yet; family refs (below) are the supported form.
-            return err.fail("{s}: component-local refs are not lowered", .{component.name});
-        }
         var seed_exprs = try arena.alloc(Module.Seed, reactive.seed_exprs.len);
         for (reactive.seed_exprs, 0..) |seed, i| {
             seed_exprs[i] = .{
@@ -671,7 +666,7 @@ fn adapt_module(arena: std.mem.Allocator, ir: *const compiler.ModuleIR) Error!Mo
             .kind = .reactive,
             .state_name = null,
             .actions = reactive.actions,
-            .refs = &.{},
+            .refs = reactive.refs,
             .seed_exprs = seed_exprs,
             .initials = try adapt_initials(arena, reactive.initial),
         };
@@ -7044,6 +7039,13 @@ const Generator = struct {
                 .type = .state_root,
             },
             .local => {
+                // A ref the component keeps in its body is its store's, not a value the render holds.
+                if (gen.module.wire) |wire| if (wire.kind == .reactive) for (wire.refs) |ref| {
+                    if (std.mem.eql(u8, ref, name)) return .{
+                        .code = ref,
+                        .type = .ref_name,
+                    };
+                };
                 var index = gen.locals.items.len;
                 while (index > 0) {
                     index -= 1;

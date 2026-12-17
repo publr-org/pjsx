@@ -1167,6 +1167,8 @@ fn localBindingsIR(allocator: Allocator, parsed: *const analyze.ParsedModule) Er
             const id = declaration.id orelse continue;
             const init = declaration.init orelse continue;
             if (id.type != .Identifier or parsed.component.prop_bindings.has(id.name)) continue;
+            // A ref the component keeps is its store's: the browser makes it, the server names it.
+            if (parsed.component.reactive) |reactive| if (reactive.hasRef(id.name)) continue;
             try locals.append(allocator, .{
                 .name = id.name,
                 .value = try expressionIR(allocator, init, parsed),
