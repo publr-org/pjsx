@@ -350,6 +350,13 @@ const Transformer = struct {
                 // Nodes are read once; a caller's text or number (`{state.label}`) stays a
                 // live read, so the component shows it as it changes.
                 const once = try self.f("{s}$j_{s}", .{ prop_alias, local.name });
+                if (default_text == null and drawnOnce(body, local.name)) {
+                    // Read where they are drawn, not as the component starts: the parts among
+                    // them take their context from what the component draws around them.
+                    try prelude.appendSlice(self.a, try self.f(" let {s};", .{once}));
+                    try prop_map.put(local.name, try self.f("(typeof ({s} || ({s} = [{s}]))[0] === \"string\" || typeof {s}[0] === \"number\" ? {s} : {s}[0])", .{ once, once, access, once, access, once }));
+                    continue;
+                }
                 try prelude.appendSlice(self.a, if (default_text) |d|
                     try self.f(" const {s} = {s} === undefined ? {s} : {s};", .{ once, access, d, access })
                 else
@@ -392,6 +399,44 @@ const Transformer = struct {
         }
         try self.rewriteBody(body, &prop_map);
         return true;
+    }
+
+    /// Whether a component draws its prop `name` once, for as long as it lives: read in one
+    /// place, straight in the markup it returns, under no condition and in no function.
+    fn drawnOnce(body: *Node, name: Str) bool {
+        if (body.type != .BlockStatement or body.statements.len == 0) return false;
+        const last = body.statements[body.statements.len - 1];
+        if (last.type != .ReturnStatement) return false;
+
+        return drawnStraight(last.argument orelse return false, name) and countReads(body, name) == 1;
+    }
+
+    fn drawnStraight(node: *Node, name: Str) bool {
+        return switch (node.type) {
+            .Identifier => util.eql(node.name, name),
+            .ParenthesizedExpression => drawnStraight(node.expression.?, name),
+            .JSXExpressionContainer => if (node.expression) |expression| drawnStraight(expression, name) else false,
+            .JSXElement, .JSXFragment => for (node.children) |child| {
+                if (drawnStraight(child, name)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// How often `name` is written as a value in `node` (a key or a member's name is not one).
+    fn countReads(node: *Node, name: Str) usize {
+        if (node.type == .Identifier) return @intFromBool(util.eql(node.name, name));
+        var count: usize = 0;
+        for (ast.childFields(node.type)) |field| {
+            const is_word = (node.type == .MemberExpression and field[0] == .property) or (node.type == .Property and field[0] == .key);
+            if (is_word and !node.computed) continue;
+            if (field[1]) {
+                for (ast.getList(node, field[0])) |child| if (child) |one| {
+                    count += countReads(one, name);
+                };
+            } else if (ast.getSingle(node, field[0])) |child| count += countReads(child, name);
+        }
+        return count;
     }
 
     fn isIdentifierName(name: Str) bool {
@@ -1756,13 +1801,13 @@ test "destructured props are live reads, and props carrying JSX are read once" {
         \\  return <button aria-pressed={pressed} aria-label={label} data-size={size} data-count={items.length} onKeyDown={onKey}>{children}</button>;
         \\}
     , "Toggle.ptsx");
-    try expectContains(code, "function Toggle($$p) { let $$p$d_items; const $$p$j_children = $$p.children;");
+    try expectContains(code, "function Toggle($$p) { let $$p$d_items; let $$p$j_children;");
     try expectContains(code, "() => $$p.pressed");
     try expectContains(code, "$$p[\"aria-label\"]");
     try expectContains(code, "$$p.size === undefined ? \"md\" : $$p.size");
     try expectContains(code, "($$p$d_items || ($$p$d_items = [[]]))[0]");
     try expectContains(code, "const onKey = () => $$p.pressed;");
-    try expectContains(code, "$$dom.insert(() => typeof $$p$j_children === \"string\" || typeof $$p$j_children === \"number\" ? $$p.children : $$p$j_children)");
+    try expectContains(code, "$$dom.insert(() => typeof ($$p$j_children || ($$p$j_children = [$$p.children]))[0] === \"string\" || typeof $$p$j_children[0] === \"number\" ? $$p.children : $$p$j_children[0])");
 }
 
 test "a component's text child stays live through a props-destructuring receiver" {
@@ -1780,8 +1825,8 @@ test "a component's text child stays live through a props-destructuring receiver
     // The caller's getter hands over the text itself, and the receiver reads it again
     // whenever it is text: a title that changes shows the change.
     try expectContains(code, "get children() {\n\treturn state.title;\n}");
-    try expectContains(code, "const $$p$j_children = $$p.children;");
-    try expectContains(code, "? $$p.children : $$p$j_children");
+    try expectContains(code, "let $$p$j_children;");
+    try expectContains(code, "? $$p.children : $$p$j_children[0]");
     // A default applies while the prop is undefined, on the live read too.
     try expectContains(code, "const $$p$j_hint = $$p.hint === undefined ? \"none\" : $$p.hint;");
     try expectContains(code, "? $$p.hint === undefined ? $$p$j_hint : $$p.hint : $$p$j_hint");
@@ -1800,7 +1845,35 @@ test "destructured props stay live when a prop's type is data no target lowers" 
     // a JSX prop is still read once.
     try expectContains(code, "function Item($$p) {");
     try expectContains(code, "() => $$p.row.prop");
-    try expectContains(code, "const $$p$j_slot = $$p.slot;");
+    try expectContains(code, "let $$p$j_slot;");
+}
+
+test "children drawn once are read inside the context around them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const code = try transformTest(arena.allocator(),
+        \\import { Publr } from "publr-jsx";
+        \\export const MenuContext = Publr.context();
+        \\export function Menu({ children }: { children: JSX.Element }) {
+        \\  const open = Publr.state(false);
+        \\  return <MenuContext value={{ open }}><div>{children}</div></MenuContext>;
+        \\}
+    , "Menu.ptsx");
+    try expectContains(code, "function Menu($$p) { let $$p$j_children;");
+    const provided = std.mem.indexOf(u8, code, "component(MenuContext").?;
+    try testing.expect(std.mem.indexOf(u8, code, "$$p.children").? > provided);
+}
+
+test "children drawn under a condition, or in two places, are read as the component starts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const code = try transformTest(arena.allocator(),
+        \\type Props = { open: boolean; children: JSX.Element };
+        \\export function Panel({ open, children }: Props) { return <div>{open && children}</div>; }
+        \\export function Twice({ children }: Props) { return <div>{children}<p>{children}</p></div>; }
+        \\export function Asked({ children }: Props) { const empty = !children; return <div hidden={empty}>{children}</div>; }
+    , "Panel.ptsx");
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, code, "const $$p$j_children = $$p.children;"));
 }
 
 test "destructured props the rewrite cannot keep exact stay a snapshot" {
