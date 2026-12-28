@@ -36,7 +36,7 @@ pub fn rewrite(allocator: Allocator, code: []const u8) err.Error![]const u8 {
         return code;
     }
 
-    const program = parser.parse(allocator, code, "early-returns") catch |e| switch (e) {
+    const program = parser.parse(allocator, code, "early-returns", .{}) catch |e| switch (e) {
         error.OutOfMemory => return e,
         // Not this stage's to report: the next parse says what is wrong.
         error.Pjsx => return code,

@@ -147,8 +147,8 @@ fn collectParens(collector: *Collector, node: *Node, context: ParenContext) anye
 }
 
 /// Remove TypeScript syntax from `code`, returning plain JavaScript.
-pub fn stripTypes(allocator: Allocator, code: []const u8, filename: []const u8) err.Error![]const u8 {
-    const parsed = parser.parseWithTypeRanges(allocator, code, filename) catch |e| switch (e) {
+pub fn stripTypes(allocator: Allocator, code: []const u8, filename: []const u8, options: parser.Options) err.Error![]const u8 {
+    const parsed = parser.parseWithTypeRanges(allocator, code, filename, options) catch |e| switch (e) {
         error.Pjsx => {
             const message = try allocator.dupe(u8, err.message());
             return err.fail("pjsx: {s}: {s}", .{ filename, message });
@@ -204,7 +204,7 @@ test "stripTypes removes annotations, type imports and type declarations" {
         \\const y = f<string>($$p, 1);
         \\const z = [($$p.a ?? (1)), !(!(x)), !((a ?? b) || c), () => ({ k: (v) }), (a, b), ($$p.o).map(($$i) => ($$i)), (
         \\  x), ((e) => e)];
-    , "x.ts");
+    , "x.ts", .{});
     try std.testing.expectEqualStrings(
         \\
         \\import { Text as Typography, TEXT_VARIANTS } from "./Text.ptsx";

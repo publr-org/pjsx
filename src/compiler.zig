@@ -1096,7 +1096,7 @@ pub fn createPjsxModule(allocator: Allocator, given_source: []const u8, filename
     var store_registration: ?StoreRegistrationIR = null;
     if (parsed.component.reactive != null or parsed.family != null) {
         if (try store.lowerParsedStoreRegistration(allocator, parsed)) |registration| {
-            const stripped = try strip_types.stripTypes(allocator, registration.code, filename);
+            const stripped = try strip_types.stripTypes(allocator, registration.code, filename, .{});
             store_registration = .{
                 .name = registration.name,
                 .code = std.mem.trimEnd(u8, stripped, "\n "),
@@ -1264,7 +1264,7 @@ fn moduleDeclarations(allocator: Allocator, parsed: *const analyze.ParsedModule,
         if (helper.len == 0 or util.eql(helper, parsed.component.name)) continue;
         if (parsed.component.reactive) |reactive| if (util.eql(helper, reactive.state_name)) continue;
         if (parsed.family) |family| if (util.eql(helper, family.state_name)) continue;
-        const stripped = try strip_types.stripTypes(allocator, src[declaration.start..declaration.end], filename);
+        const stripped = try strip_types.stripTypes(allocator, src[declaration.start..declaration.end], filename, .{});
         const function = declaration.type == .FunctionDeclaration or
             (declaration.type == .VariableDeclaration and declaration.declarations[0].init != null and
                 (declaration.declarations[0].init.?.type == .ArrowFunctionExpression or declaration.declarations[0].init.?.type == .FunctionExpression));

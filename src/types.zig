@@ -78,7 +78,7 @@ pub const Context = struct {
         const source = try resolver.load(resolver.context, c.a, m.filename, specifier) orelse return err.fail("pjsx: {s}: cannot resolve type module {s}", .{ m.filename, specifier });
         if (c.modules.get(source.filename)) |found| return found;
         const canonical = try canonicalize.canonicalize(c.a, source.code);
-        return c.add(source.filename, canonical.code, try parser.parse(c.a, canonical.code, source.filename));
+        return c.add(source.filename, canonical.code, try parser.parse(c.a, canonical.code, source.filename, .{}));
     }
     fn textType(c: *Context, m: *Module, source: []const u8) Error!*Type {
         var p = try TypeParser.init(c, m, source);

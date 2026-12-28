@@ -1587,7 +1587,7 @@ pub fn collectClassTokens(allocator: Allocator, parsed: *const ParsedModule) Err
 /// lower. A bare name or member as a class value is a passed-through prop and adds nothing.
 pub fn collectSourceClassTokens(allocator: Allocator, source: []const u8, filename: []const u8) Error![]const []const u8 {
     const canonical = try canonicalize_mod.canonicalize(allocator, source);
-    const program = parser.parse(allocator, canonical.code, filename) catch |e| switch (e) {
+    const program = parser.parse(allocator, canonical.code, filename, .{}) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.Pjsx => {
             const message = try allocator.dupe(u8, err.message());
@@ -1921,7 +1921,7 @@ test "finite string maps are collected from module-level literal objects" {
 }
 
 fn parseNamed(allocator: Allocator, code: []const u8, filename: []const u8) Error!*Node {
-    return parser.parse(allocator, code, filename) catch |e| switch (e) {
+    return parser.parse(allocator, code, filename, .{}) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.Pjsx => {
             const message = try allocator.dupe(u8, err.message());
@@ -1950,7 +1950,7 @@ pub fn moduleState(allocator: Allocator, parsed: *const ParsedModule, specifier:
     const resolver = parsed.resolver orelse return .{ .name = "state" };
     const loaded = (try resolver.load(resolver.context, allocator, parsed.filename, specifier)) orelse return .{ .name = "state" };
     const canonical = try canonicalize_mod.canonicalize(allocator, loaded.code);
-    const program = parser.parse(allocator, canonical.code, loaded.filename) catch |e| switch (e) {
+    const program = parser.parse(allocator, canonical.code, loaded.filename, .{}) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.Pjsx => return .{ .name = "state" },
     };

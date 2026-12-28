@@ -8,7 +8,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Node = ast.Node;
 pub fn compile(a: A, source: S, filename: S, runtime: S) err.Error!S {
-    const program = try parser.parse(a, source, filename);
+    const program = try parser.parse(a, source, filename, .{});
     var transform = Transform{
         .a = a,
         .source = source,

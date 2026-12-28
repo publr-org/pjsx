@@ -115,7 +115,7 @@ const Emitted = struct {
 
 pub fn transformPjsx(allocator: Allocator, source: []const u8, options: Options) Error!Result {
     const filename = options.filename orelse "component.ptsx";
-    const program = parser.parse(allocator, source, filename) catch |e| switch (e) {
+    const program = parser.parse(allocator, source, filename, .{}) catch |e| switch (e) {
         error.Pjsx => {
             const message = try allocator.dupe(u8, err.message());
             return err.fail("pjsx: parse error in {s}: {s}", .{ filename, message });

@@ -24,7 +24,7 @@ pub const Declaration = struct {
     kind: S,
 };
 pub fn inspect(a: A, source: S, filename: S) err.Error![]const Declaration {
-    const program = try parser.parse(a, source, filename);
+    const program = try parser.parse(a, source, filename, .{});
     var t = Transform{
         .a = a,
         .source = source,
@@ -40,7 +40,7 @@ pub const Options = struct {
     html: bool = false,
 };
 pub fn compile(a: A, source: S, filename: S, options: Options) err.Error!S {
-    const program = try parser.parse(a, source, filename);
+    const program = try parser.parse(a, source, filename, .{});
     var t = Transform{
         .a = a,
         .source = source,

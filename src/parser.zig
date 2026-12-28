@@ -22,19 +22,31 @@ pub const Error = err.Error;
 const NodeList = std.ArrayList(*Node);
 const OptNodeList = std.ArrayList(?*Node);
 
+pub const Options = struct {
+    /// HTML's void elements (`<link>`, `<br>`) end at their `>`, as in a page's markup, with
+    /// or without `/>`. Off for a module and for XML, where `<link>` holds its address.
+    void_elements: bool = false,
+};
+
+const void_elements = std.StaticStringMap(void).initComptime(.{
+    .{"area"},  .{"base"}, .{"br"},   .{"col"},    .{"embed"}, .{"hr"},  .{"img"},
+    .{"input"}, .{"link"}, .{"meta"}, .{"source"}, .{"track"}, .{"wbr"},
+});
+
 /// Parse a TSX module. `filename` is used in diagnostics.
-pub fn parse(allocator: Allocator, source: []const u8, filename: []const u8) Error!*Node {
-    return (try parseWithTypeRanges(allocator, source, filename)).program;
+pub fn parse(allocator: Allocator, source: []const u8, filename: []const u8, options: Options) Error!*Node {
+    return (try parseWithTypeRanges(allocator, source, filename, options)).program;
 }
 
 /// Find a template interpolation's closing brace using the TSX grammar, including
 /// regular expressions, comments, nested template literals and JSX children.
-pub fn expressionEnd(allocator: Allocator, source: []const u8, filename: []const u8) Error!u32 {
+pub fn expressionEnd(allocator: Allocator, source: []const u8, filename: []const u8, options: Options) Error!u32 {
     var p = Parser{
         .allocator = allocator,
         .src = source,
         .lexer = Lexer.init(allocator, source),
         .filename = filename,
+        .options = options,
     };
     try p.advance();
     try p.expectPunct("{");
@@ -51,12 +63,13 @@ pub const Parsed = struct {
 };
 
 /// Parse and also report every TypeScript-only source range, for type stripping.
-pub fn parseWithTypeRanges(allocator: Allocator, source: []const u8, filename: []const u8) Error!Parsed {
+pub fn parseWithTypeRanges(allocator: Allocator, source: []const u8, filename: []const u8, options: Options) Error!Parsed {
     var p = Parser{
         .allocator = allocator,
         .src = source,
         .lexer = Lexer.init(allocator, source),
         .filename = filename,
+        .options = options,
     };
     try p.advance();
     const program = try p.parseProgram();
@@ -77,6 +90,7 @@ pub const Parser = struct {
     src: []const u8,
     lexer: Lexer,
     filename: []const u8,
+    options: Options = .{},
     tok: Token = .{},
     prev_end: u32 = 0,
     in_generator: bool = false,
@@ -2307,6 +2321,11 @@ pub const Parser = struct {
         }
         opening.end = self.tok.end;
         element.opening_element = opening;
+        if (self.options.void_elements and self.endsAtOpening(opening)) {
+            opening.self_closing = true;
+            element.end = self.tok.end;
+            return element;
+        }
         element.children = try self.parseJsxChildren(self.tok.end);
         const close_start = self.tok.start;
         try self.jsxTag();
@@ -2321,6 +2340,17 @@ pub const Parser = struct {
         element.closing_element = closing;
         element.end = self.tok.end;
         return element;
+    }
+
+    /// Whether an element whose `>` was just read is a void one; `<br></br>`, which JSX
+    /// takes, is read to its closing tag.
+    fn endsAtOpening(self: *Parser, opening: *Node) bool {
+        const name = self.src[opening.name_node.?.start..opening.name_node.?.end];
+        if (!void_elements.has(name)) return false;
+        const rest = std.mem.trimStart(u8, self.src[self.tok.end..], " \t\r\n");
+        if (!std.mem.startsWith(u8, rest, "</") or !std.mem.startsWith(u8, rest[2..], name)) return true;
+        const after = rest[2 + name.len ..];
+        return after.len > 0 and Lexer.isIdentPart(after[0]);
     }
 
     fn jsxNamesMatch(self: *Parser, a: *Node, b: *Node) Error!bool {
@@ -2479,7 +2509,7 @@ pub const Parser = struct {
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 fn parseTest(a: Allocator, src: []const u8) !*Node {
-    return parse(a, src, "test.tsx") catch |e| {
+    return parse(a, src, "test.tsx", .{}) catch |e| {
         std.debug.print("parse error: {s}\n", .{err.message()});
         return e;
     };
@@ -2558,10 +2588,38 @@ test "distinguishes arrows, parenthesized expressions, ternaries and regex" {
     try std.testing.expectEqual(Type.LabeledStatement, program.statements[6].type);
 }
 
+test "void elements end at their `>` where asked, and close as in JSX everywhere" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const html: Options = .{
+        .void_elements = true,
+    };
+    const source = "(on ? <><link rel=\"icon\" href={x}><meta name='a'><p>a<br>b<br/>c<img src=\"/a\">" ++
+        "<input disabled></input><hr></p></> : null)";
+    const program = try parse(a, source, "page.publr", html);
+    const fragment = program.statements[0].expression.?.expression.?.consequent.?;
+
+    try std.testing.expectEqual(@as(usize, 3), fragment.children.len);
+    try std.testing.expectEqualStrings("<link rel=\"icon\" href={x}>", fragment.children[0].slice(source));
+    try std.testing.expect(fragment.children[0].opening_element.?.self_closing);
+    try std.testing.expectEqual(@as(usize, 8), fragment.children[2].children.len);
+    try std.testing.expectEqualStrings("<input disabled></input>", fragment.children[2].children[6].slice(source));
+
+    try std.testing.expectError(error.Pjsx, parse(a, "(<p><br></p>)", "module.tsx", .{}));
+    try std.testing.expectError(error.Pjsx, parse(a, "(<p><b></p>)", "page.publr", html));
+
+    // XML's <link> holds its address.
+    const feed = try parse(a, "(<item><link>{url}</link></item>)", "feed.xml.publr", .{});
+    const item = feed.statements[0].expression.?.expression.?;
+
+    try std.testing.expectEqual(@as(usize, 1), item.children[0].children.len);
+}
+
 test "reports a parse error with a message" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.Pjsx, parse(arena.allocator(), "const = ;", "bad.tsx"));
+    try std.testing.expectError(error.Pjsx, parse(arena.allocator(), "const = ;", "bad.tsx", .{}));
     try std.testing.expect(err.message().len > 0);
 }
 
@@ -2576,7 +2634,7 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) !void {
         const chunk = try input.addManyAsSlice(arena.allocator(), smith.value(u6));
         smith.bytes(chunk);
     }
-    _ = parse(arena.allocator(), input.items, "fuzz.tsx") catch |e| switch (e) {
+    _ = parse(arena.allocator(), input.items, "fuzz.tsx", .{ .void_elements = smith.value(bool) }) catch |e| switch (e) {
         error.Pjsx => {},
         else => return e,
     };

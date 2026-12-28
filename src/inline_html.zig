@@ -73,12 +73,12 @@ fn view(program: *N, requested: ?S, static_shell: bool) ?View {
     return null;
 }
 pub fn isDisplayOnly(a: A, source: S, filename: S) Error!bool {
-    return view(try parser.parse(a, source, filename), null, false) != null;
+    return view(try parser.parse(a, source, filename, .{}), null, false) != null;
 }
 /// No local setup, incoming props, dynamic expressions, directives or helpers.
 /// Imported children receive fixed props and activate at their own roots.
 pub fn isStaticShell(a: A, source: S, filename: S) Error!bool {
-    return view(try parser.parse(a, source, filename), null, true) != null;
+    return view(try parser.parse(a, source, filename, .{}), null, true) != null;
 }
 const Edit = struct {
     start: usize,
@@ -103,7 +103,7 @@ fn apply(a: A, source: S, edits: []Edit, start: usize, end: usize) Error!S {
     return out.toOwnedSlice(a);
 }
 pub fn expand(a: A, source: S, filename: S, resolver: types.Resolver) Error!S {
-    const program = try parser.parse(a, source, filename);
+    const program = try parser.parse(a, source, filename, .{});
     var edits: std.ArrayList(Edit) = .empty;
     const Context = struct {
         a: A,
@@ -123,7 +123,7 @@ pub fn expand(a: A, source: S, filename: S, resolver: types.Resolver) Error!S {
                 for (statement.specifiers) |entry| {
                     if (entry.type != .ImportSpecifier or entry.local == null or entry.imported == null or !entry.local.?.isIdentifier(tag.name)) continue;
                     const loaded = (try c.resolver.load(c.resolver.context, c.a, c.filename, spec)) orelse continue;
-                    const child_program = try parser.parse(c.a, loaded.code, loaded.filename);
+                    const child_program = try parser.parse(c.a, loaded.code, loaded.filename, .{});
                     const child = view(child_program, entry.imported.?.name, false) orelse continue;
                     var props = util.OrderedMap(S).init(c.a);
                     for (n.opening_element.?.attributes) |attr| {

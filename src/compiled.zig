@@ -112,7 +112,7 @@ const Generator = struct {
             for (import.names) |entry| {
                 if (entry.type_only or !util.eql(entry.local, name)) continue;
                 const loaded = (try resolver.load(resolver.context, g.a, g.module.filename, import.source)) orelse return fail("shared store module could not be resolved");
-                const tree = try @import("parser.zig").parse(g.a, loaded.code, loaded.filename);
+                const tree = try @import("parser.zig").parse(g.a, loaded.code, loaded.filename, .{});
                 var create_name: ?S = null;
                 for (tree.statements) |statement| {
                     if (statement.type != .ImportDeclaration or statement.source == null or !util.eql(statement.source.?.stringValue() orelse "", "publr")) continue;

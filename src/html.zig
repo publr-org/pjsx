@@ -15,16 +15,16 @@ pub fn behavior(a: A, module: *const @import("compiler.zig").ModuleIR) Error!S {
     const source = try @import("intrinsics.zig").compile(a, canonical.code, module.filename, .{
         .html = true,
     });
-    const program = try parser.parse(a, source, module.filename);
+    const program = try parser.parse(a, source, module.filename, .{});
     var t = Transform{
         .a = a,
         .source = source,
     };
     const code = try t.emit(program);
     if (try @import("inline_html.zig").isStaticShell(a, module.source, module.filename))
-        return @import("strip_types.zig").stripTypes(a, try std.fmt.allocPrint(a, "import * as $$html from \"publr/html\";\n{s}", .{code}), module.filename);
+        return @import("strip_types.zig").stripTypes(a, try std.fmt.allocPrint(a, "import * as $$html from \"publr/html\";\n{s}", .{code}), module.filename, .{});
     const registration = try std.fmt.allocPrint(a, "import * as $$html from \"publr/html\";\n{s}\n$$html.register({s}, {s});\n", .{ code, try util.jsonString(a, try @import("compiled.zig").storeName(a, module)), module.component.name });
-    return @import("strip_types.zig").stripTypes(a, registration, module.filename);
+    return @import("strip_types.zig").stripTypes(a, registration, module.filename, .{});
 }
 const Template = struct {
     markup: std.ArrayList(u8) = .empty,

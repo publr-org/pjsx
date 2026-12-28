@@ -36,7 +36,7 @@ pub fn transformPjsxToDom(allocator: Allocator, source: []const u8, filename: []
     });
     const typescript_name = try std.fmt.allocPrint(allocator, "{s}.ts", .{filename});
     const specialized = try @import("specialize.zig").compile(allocator, transformed.code, typescript_name, options.runtime_import orelse "publr/dom");
-    const stripped = try strip_types.stripTypes(allocator, specialized, typescript_name);
+    const stripped = try strip_types.stripTypes(allocator, specialized, typescript_name, .{});
     return .{
         .code = stripped,
         .map = null,
